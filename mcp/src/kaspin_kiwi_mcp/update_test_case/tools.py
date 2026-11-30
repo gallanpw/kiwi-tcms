@@ -1,4 +1,5 @@
 import json
+from functools import partial
 
 from mcp.server.fastmcp import Context
 
@@ -9,15 +10,31 @@ from ..core.runtime import _login, _thread
 from .text import merge_case_parts, parse_case_text
 
 
-async def _find_case(ctx, product, case_id):
+def _single_match(kiwi, method, query):
+    rows = kiwi.call(method, query)
+    if not isinstance(rows, list) or len(rows) > 1:
+        raise ValueError(f"Unexpected response from {method}: expected at most one row.")
+    if not rows:
+        return None
+    row = rows[0]
+    if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] <= 0:
+        raise ValueError(f"Unexpected response from {method}: invalid row ID.")
+    return row
+
+
+async def _find_case(ctx, product, case_id, *, include_product=False):
     kiwi = await _login(config.creds_from_context(ctx))
-    found = await _thread(kiwi.first, "Product.filter", {"name": product})
+    # Removal needs a single, unambiguous product ID to put in its delete query.
+    first = partial(_single_match, kiwi) if include_product else kiwi.first
+    found = await _thread(first, "Product.filter", {"name": product})
     if not found:
         raise ValueError(f"Product '{product}' does not exist in Kiwi.")
-    case = await _thread(kiwi.first, "TestCase.filter", {"id": case_id, "category__product": found["id"]})
+    if include_product and not isinstance(found.get("name"), str):
+        raise ValueError("Unexpected response from Product.filter: invalid product name.")
+    case = await _thread(first, "TestCase.filter", {"id": case_id, "category__product": found["id"]})
     if not case:
         raise ValueError(f"Test case #{case_id} was not found in product '{product}'.")
-    return kiwi, case
+    return (kiwi, case, found["id"]) if include_product else (kiwi, case)
 
 
 def _truncate(value, limit):

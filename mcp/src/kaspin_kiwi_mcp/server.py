@@ -20,6 +20,7 @@ from .backup_test_case.tools import register_upload as _register_upload
 from .search_test_case import tools as search_tools
 from .create_test_case import tools as create_tools
 from .update_test_case import tools as update_tools
+from .delete_test_case import tools as delete_tools
 
 logging.getLogger("httpx").setLevel(logging.WARNING)  # request URLs are noise in the client log
 
@@ -34,6 +35,8 @@ mcp = FastMCP(
         " To check what already exists use search_test_case; to add brand-new cases use create_test_case (preview first, drafts by default, never creates products)."
         " For a table of NEW cases (CSV, Excel, Google Sheets) call get_create_format first (not get_file_format, which describes the backup/import format) and then create_test_case_csv; the server never receives files or opens links, you send the table as text."
         " To edit one existing case, call get_test_case first, then preview update_test_case in its owning product and write with dry_run=false only after the user agrees."
+        " Use delete_test_case to remove one test case (reversible disabling by default, permanent removal only when "
+        "the user explicitly asks), preview first, and write with dry_run=false only after the user agrees."
     ),
     stateless_http=True,  # credentials ride on every request; restarts do not break client sessions
     json_response=True,
@@ -49,6 +52,7 @@ tools.register(mcp)
 search_tools.register(mcp)
 create_tools.register(mcp)
 update_tools.register(mcp)
+delete_tools.register(mcp)
 
 
 @mcp.custom_route("/mcp/health", methods=["GET"])

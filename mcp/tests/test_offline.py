@@ -5,12 +5,14 @@ import json
 import socket
 import threading
 import time
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
 
 from kaspin_kiwi_mcp import server
 from kaspin_kiwi_mcp.core import config, jobs
+from kaspin_kiwi_mcp.core.kiwi import KiwiError
 from kaspin_kiwi_mcp.backup_test_case import uploads
 from kaspin_kiwi_mcp.backup_test_case.formats import FormatError, cases_to_pivot, read_pivot, rows_to_pivot, write_pivot
 from kaspin_kiwi_mcp.backup_test_case.formats import (
@@ -25,6 +27,7 @@ from kaspin_kiwi_mcp.backup_test_case.zebrunner import (
     fetch_pivot,
     parse_url,
 )
+from kaspin_kiwi_mcp.delete_test_case.tools import delete_test_case
 
 PIVOT = {
     "product": "KPPOS",
@@ -236,35 +239,100 @@ def test_fetch_wrong_host_is_a_readable_error():
 
 
 class FakeKiwi:
-    """Just enough of Kiwi's RPC to watch what the importer does."""
+    """In-memory Kiwi RPC for the case tools."""
+
+    CASE_DEPENDENTS = {
+        "TestCaseTag": "testcases.TestCaseTag",
+        "TestCaseComponent": "testcases.TestCaseComponent",
+        "Property": "testcases.Property",
+        "TestCaseEmailSettings": "testcases.TestCaseEmailSettings",
+        "TestExecution": "testruns.TestExecution",
+        "Comment": None,  # deletion signals remove these outside the collector's counts
+        "Attachment": None,
+    }
 
     def __init__(self):
         self.db = {
             "PlanType": [{"id": 1, "name": "Function"}],
-            "TestCaseStatus": [{"id": 1, "name": "CONFIRMED"}, {"id": 2, "name": "PROPOSED"}],
+            "TestCaseStatus": [{"id": 1, "name": "CONFIRMED", "is_confirmed": True},
+                               {"id": 2, "name": "PROPOSED", "is_confirmed": False}],
             "Priority": [{"id": i, "value": f"P{i}"} for i in range(1, 6)],
             "Product": [], "Version": [], "TestPlan": [], "Category": [],
-            "Classification": [], "TestCase": [],
+            "Classification": [], "TestCase": [], "Tag": [], "Component": [], "TestExecutionProperty": [],
+            **{kind: [] for kind in self.CASE_DEPENDENTS},
         }  # fmt: skip
         self.writes = []
         self.reads = []
         self.n = 100
 
     def first(self, method, query):
+        hits = self._filter(method, query)
+        return hits[0] if hits else None
+
+    def _filter(self, method, query):
         self.reads.append((method, query))
         kind = method.split(".")[0]
         if kind == "TestCase":
-            if "tag__name" in query:
-                hits = [c for c in self.db["TestCase"] if c["tag"] == query["tag__name"]]
-            else:
-                hits = [c for c in self.db["TestCase"] if query["plan"] in c.get("plans", [])
-                        and c["summary"].casefold() == query["summary__iexact"].casefold()]
-        else:
-            hits = [r for r in self.db[kind] if all(r.get(k) == v for k, v in query.items())]
-        return hits[0] if hits else None
+            return [row.copy() for row in self.db[kind] if self._case_matches(row, query)]
+        if kind == "TestPlan" and "cases" in query:
+            plans = {plan for case in self.db["TestCase"] if case["id"] == query["cases"] for plan in case["plans"]}
+            return [row.copy() for row in self.db[kind] if row["id"] in plans]
+        if kind == "Tag" and "case" in query:
+            case_id = query["case"]
+            tag_ids = {link["tag"] for link in self.db["TestCaseTag"] if link["case"] == case_id}
+            return [{**row, "case": case_id} for row in self.db[kind] if row["id"] in tag_ids]
+        if kind == "TestCaseStatus" and "name__iexact" in query:
+            return [row.copy() for row in self.db[kind] if row["name"].casefold() == query["name__iexact"].casefold()]
+        hits = [row.copy() for row in self.db[kind] if all(row.get(key) == value for key, value in query.items())]
+        return sorted(hits, key=lambda row: row["id"]) if kind == "TestExecution" else hits
+
+    def _case_matches(self, row, query):
+        for key, value in query.items():
+            if key == "plan":
+                if value not in row.get("plans", []):
+                    return False
+            elif key == "summary__iexact":
+                if row["summary"].casefold() != value.casefold():
+                    return False
+            elif key == "executions__isnull":
+                has_execution = any(execution["case"] == row["id"] for execution in self.db["TestExecution"])
+                if value != (not has_execution):
+                    return False
+            elif row.get({"pk": "id", "tag__name": "tag"}.get(key, key)) != value:
+                return False
+        return True
+
+    def _remove_cases(self, query):
+        if query.keys() - {"pk", "id", "category__product", "case_status", "executions__isnull"}:
+            raise ValueError(f"Unsupported TestCase.remove lookup: {query}")
+        matched = [row for row in self.db["TestCase"] if self._case_matches(row, query)]
+        if not matched:
+            return [0, {}]
+        ids = {row["id"] for row in matched}
+        counts = {"testcases.TestCase": len(matched)}
+        plan_links = sum(len(row.get("plans", [])) for row in matched)
+        if plan_links:
+            counts["testcases.TestCasePlan"] = plan_links
+        execution_ids = {row["id"] for row in self.db["TestExecution"] if row["case"] in ids}
+        execution_properties = self.db["TestExecutionProperty"]
+        self.db["TestExecutionProperty"] = [row for row in execution_properties
+                                            if row["execution"] not in execution_ids]
+        removed_properties = len(execution_properties) - len(self.db["TestExecutionProperty"])
+        if removed_properties:
+            counts["testruns.TestExecutionProperty"] = removed_properties
+        self.db["TestCase"] = [row for row in self.db["TestCase"] if row["id"] not in ids]
+        for kind, label in self.CASE_DEPENDENTS.items():
+            before = self.db[kind]
+            self.db[kind] = [row for row in before if row["case"] not in ids]
+            removed = len(before) - len(self.db[kind])
+            if removed and label:
+                counts[label] = removed
+        return [sum(counts.values()), counts]
 
     def call(self, method, *args):
         kind, action = method.split(".")
+        if action == "filter":
+            return self._filter(method, args[0])
         self.writes.append((method, args))
         if action == "create":
             self.n += 1
@@ -280,17 +348,32 @@ class FakeKiwi:
         if method == "TestCase.update":
             row = next(c for c in self.db["TestCase"] if c["id"] == args[0])
             self._save_case(row, args[1])
+            if not any(settings["case"] == row["id"] for settings in self.db["TestCaseEmailSettings"]):
+                self.db["TestCaseEmailSettings"].append({"case": row["id"]})
             return row.copy()
+        if method == "TestCase.remove":
+            return self._remove_cases(args[0])
         if method == "TestCase.add_tag":
-            next(c for c in self.db["TestCase"] if c["id"] == args[0])["tag"] = args[1]
-        if method == "TestPlan.add_case":
+            case_id, name = args
+            next(c for c in self.db["TestCase"] if c["id"] == case_id)["tag"] = name
+            tag = next((row for row in self.db["Tag"] if row["name"] == name), None)
+            if tag is None:
+                tag = {"id": max((row["id"] for row in self.db["Tag"]), default=0) + 1, "name": name}
+                self.db["Tag"].append(tag)
+            link = {"case": case_id, "tag": tag["id"]}
+            if link not in self.db["TestCaseTag"]:
+                self.db["TestCaseTag"].append(link)
+        elif method == "TestPlan.add_case":
             next(c for c in self.db["TestCase"] if c["id"] == args[1])["plans"].append(args[0])
+        else:
+            pytest.fail(f"Unexpected write: {method}")
 
     def _save_case(self, row, values):
         row.update(values)
-        if "text" in values:
-            # Kiwi saves text through forms.CharField(strip=True).
-            row["text"] = values["text"].strip()
+        for field in ("text", "script", "arguments"):
+            if field in row:
+                # Kiwi re-cleans stored strings through the update form.
+                row[field] = (row[field] or "").strip()
         for key, kind, field in (("priority", "Priority", "value"), ("case_status", "TestCaseStatus", "name"),
                                  ("category", "Category", "name")):
             if key in values:
@@ -799,11 +882,12 @@ def test_create_background_forwards_import_options(tool_kiwi, monkeypatch):
     assert kiwi.writes == []
 
 
-def test_hosted_server_lists_search_create_and_update_with_old_tools():
+def test_hosted_server_lists_case_management_with_old_tools():
     names = {t.name for t in asyncio.run(server.mcp.list_tools())}
     assert names == {"check_connection", "import_from_zebrunner", "get_file_format", "import_cases",
                      "import_csv_text", "get_import_status", "search_test_case", "create_test_case",
-                     "create_test_case_csv", "get_create_format", "get_test_case", "update_test_case"}
+                     "create_test_case_csv", "get_create_format", "get_test_case", "update_test_case",
+                     "delete_test_case"}
 
 
 # ---------------------------------------------------------- creation from tables
@@ -1197,52 +1281,13 @@ EDIT_PARTS = {
 }
 
 
-class UpdateKiwi(FakeKiwi):
-    """Read filters for existing-case tools and importer integration."""
-
-    def first(self, method, query):
-        if method == "TestCase.filter":
-            rows = self.call(method, query)
-            return rows[0] if rows else None
-        return super().first(method, query)
-
-    def call(self, method, *args):
-        if method.endswith(".filter"):
-            query = args[0]
-            self.reads.append((method, query))
-            kind = method.split(".")[0]
-            if kind == "TestCase":
-                def matches(row):
-                    for key, value in query.items():
-                        if key == "plan":
-                            if value not in row.get("plans", []):
-                                return False
-                        elif key == "summary__iexact":
-                            if row["summary"].casefold() != value.casefold():
-                                return False
-                        elif row.get(key) != value:
-                            return False
-                    return True
-                return [row.copy() for row in self.db[kind] if matches(row)]
-            if kind == "TestPlan" and "cases" in query:
-                case = next(row for row in self.db["TestCase"] if row["id"] == query["cases"])
-                return [row.copy() for row in self.db[kind] if row["id"] in case["plans"]]
-            return [row.copy() for row in self.db[kind] if all(row.get(k) == v for k, v in query.items())]
-        if method == "TestCase.update" or method.endswith(".create") or method in ("TestCase.add_tag", "TestPlan.add_case"):
-            return super().call(method, *args)
-        pytest.fail(f"Unexpected write: {method}")
-
-
 @pytest.fixture
 def update_kiwi(tool_kiwi, monkeypatch):
-    from kaspin_kiwi_mcp.backup_test_case import tools as backup
-    from kaspin_kiwi_mcp.create_test_case import tools as create
-
-    base, ctx = tool_kiwi
-    kiwi = UpdateKiwi()
-    kiwi.db = base.db
-    kiwi.db["TestCaseStatus"].extend([{"id": 3, "name": "DISABLED"}, {"id": 4, "name": "NEED_UPDATE"}])
-    kiwi.db["Tag"] = [{"id": 1, "name": "KPWEB-1", "case": 123}]
+    kiwi, ctx = tool_kiwi
+    kiwi.db["TestCaseStatus"].extend([{"id": 3, "name": "DISABLED", "is_confirmed": False},
+                                     {"id": 4, "name": "NEED_UPDATE", "is_confirmed": True}])
+    kiwi.db["Tag"] = [{"id": 1, "name": "KPWEB-1"}]
+    kiwi.db["TestCaseTag"] = [{"tag": 1, "case": 123}]
     kiwi.db["Product"][0]["name"] = "KPWEB"
     kiwi.db["TestPlan"] = [{"id": 20, "name": "Login"}]
     kiwi.db["TestCase"] = [{
@@ -1255,8 +1300,7 @@ def update_kiwi(tool_kiwi, monkeypatch):
         assert creds.kiwi == ["qa", "pw"]
         return kiwi
 
-    for module in (backup, create, update_tools):
-        monkeypatch.setattr(module, "_login", login)
+    monkeypatch.setattr(update_tools, "_login", login)
     return kiwi, ctx
 
 
@@ -1666,3 +1710,285 @@ def test_update_ignores_only_trailing_text_whitespace(update_kiwi, ending):
         "No changes: test case #123 already has these values."
     )
     assert kiwi.writes == []
+
+
+# ------------------------------------------------------------ disable/remove cases
+
+
+@pytest.fixture
+def delete_kiwi(update_kiwi, monkeypatch):
+    monkeypatch.delenv("MCP_ENABLE_DELETE", raising=False)
+    return update_kiwi
+
+
+@pytest.fixture
+def removable_kiwi(delete_kiwi, monkeypatch):
+    kiwi, ctx = delete_kiwi
+    kiwi._save_case(kiwi.db["TestCase"][0], {"case_status": 3})
+    monkeypatch.setenv("MCP_ENABLE_DELETE", "1")
+    return kiwi, ctx
+
+
+def test_delete_tool_registration():
+    tools = {tool.name: tool for tool in asyncio.run(server.mcp.list_tools())}
+    tool = tools["delete_test_case"]
+    assert server.mcp.name == "kaspin-kiwi"
+    assert tool.annotations.destructiveHint is True and tool.annotations.readOnlyHint is False
+    schema = tool.inputSchema
+    assert set(schema["properties"]) == {"product", "case_id", "permanent", "dry_run"}
+    assert set(schema["required"]) == {"product", "case_id"}
+    assert schema["properties"]["case_id"]["type"] == "integer"
+    assert schema["properties"]["permanent"]["default"] is False
+    assert schema["properties"]["dry_run"]["default"] is True
+    for requirement in ("MCP_ENABLE_DELETE", "DISABLED", "no executions", "cannot be undone", "One case per call"):
+        assert requirement in tool.description
+    assert "Use delete_test_case" in server.mcp.instructions
+
+
+@pytest.mark.parametrize("is_confirmed", [False, True])
+def test_delete_default_disable_preview_write_and_repeat(delete_kiwi, is_confirmed):
+    kiwi, ctx = delete_kiwi
+    kiwi.db["TestCaseStatus"][2].update(name="dIsAbLeD", is_confirmed=is_confirmed)
+    kiwi.db["TestExecution"] = [{"id": 1, "case": 123, "run": 20}]
+    before = deepcopy(kiwi.db)
+    preview = asyncio.run(delete_test_case(ctx, "KPWEB", 123))
+    assert preview.startswith("DRY RUN (nothing written)")
+    assert "#123 (Login success)" in preview and "PROPOSED -> DISABLED" in preview
+    assert "update_test_case(status='PROPOSED')" in preview
+    assert ("cannot be added to new test runs" in preview) is (not is_confirmed)
+    assert preview.splitlines()[-1] == "Run again with dry_run=false to write this to Kiwi after the user agrees."
+    assert kiwi.writes == [] and kiwi.db == before
+
+    result = asyncio.run(delete_test_case(ctx, "KPWEB", 123, dry_run=False))
+    assert result.startswith("DISABLED") and "PROPOSED -> DISABLED" in result
+    assert ("cannot be added to new test runs" in result) is (not is_confirmed)
+    assert "Run again" not in result
+    assert kiwi.db["TestExecution"] == before["TestExecution"]
+    assert kiwi.db["TestCase"][0]["case_status"] == 3
+    assert asyncio.run(delete_test_case(ctx, "KPWEB", 123, dry_run=False)).startswith("No changes:")
+    assert kiwi.writes == [("TestCase.update", (123, {"case_status": 3}))]
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_delete_disable_requires_disabled_status(delete_kiwi, dry_run):
+    kiwi, ctx = delete_kiwi
+    del kiwi.db["TestCaseStatus"][2]
+    with pytest.raises(ValueError, match="Status DISABLED does not exist.*Nothing changed"):
+        asyncio.run(delete_test_case(ctx, "KPWEB", 123, dry_run=dry_run))
+    assert kiwi.writes == []
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("flag", [None, "", "0", "false", "no", "on", "2"])
+def test_delete_permanent_flag_refuses_before_login(delete_kiwi, monkeypatch, flag, dry_run):
+    kiwi, ctx = delete_kiwi
+    if flag is not None:
+        monkeypatch.setenv("MCP_ENABLE_DELETE", flag)
+
+    async def login(_creds):
+        pytest.fail("Flag check must precede Kiwi login")
+
+    monkeypatch.setattr(update_tools, "_login", login)
+    with pytest.raises(ValueError, match="MCP_ENABLE_DELETE is off.*Nothing changed.*permanent=false"):
+        asyncio.run(delete_test_case(ctx, "KPWEB", 123, permanent=True, dry_run=dry_run))
+    assert kiwi.reads == kiwi.writes == []
+
+
+@pytest.mark.parametrize("flag", ["1", "true", "yes", " 1 ", " TrUE\t", "\nYes "])
+def test_delete_permanent_flag_enabled_at_call_time(removable_kiwi, monkeypatch, flag):
+    kiwi, ctx = removable_kiwi
+    monkeypatch.setenv("MCP_ENABLE_DELETE", flag)
+    before = deepcopy(kiwi.db)
+    preview = asyncio.run(delete_test_case(ctx, "KPWEB", 123, permanent=True))
+    assert preview.startswith("DRY RUN (nothing written) - permanent removal of test case #123")
+    for line in ("title: Login success", "product: KPWEB", "status: DISABLED", "priority: P3",
+                 "category: Login", "plans: Login (#20)", "tags: KPWEB-1", "cannot be undone", "reversible alternative",
+                 "plan, tag and component links", "properties", "comments", "attachments"):
+        assert line in preview
+    assert preview.splitlines()[-1] == (
+        "Run again with permanent=true and dry_run=false to write this to Kiwi after the user agrees."
+    )
+    assert kiwi.reads[-2:] == [("TestPlan.filter", {"cases": 123}), ("Tag.filter", {"case": 123})]
+    monkeypatch.delenv("MCP_ENABLE_DELETE")
+    with pytest.raises(ValueError, match="MCP_ENABLE_DELETE is off"):
+        asyncio.run(delete_test_case(ctx, "KPWEB", 123, permanent=True, dry_run=False))
+    assert kiwi.writes == [] and kiwi.db == before
+
+
+@pytest.mark.parametrize("permanent", [False, True])
+@pytest.mark.parametrize("case_id", [0, -1])
+def test_delete_requires_positive_id(removable_kiwi, permanent, case_id):
+    kiwi, ctx = removable_kiwi
+    with pytest.raises(ValueError, match="case_id must be a positive integer"):
+        asyncio.run(delete_test_case(ctx, "KPWEB", case_id, permanent=permanent, dry_run=False))
+    assert kiwi.reads == kiwi.writes == []
+
+
+@pytest.mark.parametrize("permanent", [False, True])
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize(("product", "case_id", "error"), [
+    ("OTHER", 123, "not found in product 'OTHER'"),
+    ("KPWEB", 999, "not found in product 'KPWEB'"),
+    ("UNKNOWN", 123, "does not exist in Kiwi"),
+])
+def test_delete_product_guard(removable_kiwi, permanent, dry_run, product, case_id, error):
+    kiwi, ctx = removable_kiwi
+    kiwi.db["Product"].append({"id": 11, "name": "OTHER"})
+    with pytest.raises(ValueError, match=error):
+        asyncio.run(delete_test_case(ctx, product, case_id, permanent=permanent, dry_run=dry_run))
+    assert all(method in {"Product.filter", "TestCase.filter"} for method, _ in kiwi.reads)
+    assert kiwi.writes == []
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("status_id", [1, 3])
+def test_delete_permanent_refuses_executions_before_status(removable_kiwi, dry_run, status_id):
+    kiwi, ctx = removable_kiwi
+    kiwi._save_case(kiwi.db["TestCase"][0], {"case_status": status_id})
+    kiwi.db["TestExecution"] = [{"id": n, "case": 123, "run": n} for n in range(40, 52)]
+    kiwi.db["TestExecution"].append({"id": 52, "case": 123, "run": 40})
+    before = deepcopy(kiwi.db)
+    with pytest.raises(ValueError, match="Permanent removal refused") as exc:
+        asyncio.run(delete_test_case(ctx, "KPWEB", 123, permanent=True, dry_run=dry_run))
+    message = str(exc.value)
+    assert "13 execution(s)" in message and "run IDs 40, 41" in message and "49, ... (2 more)" in message
+    assert "Keep the case disabled" in message and "Nothing changed" in message
+    assert kiwi.reads[-1] == ("TestExecution.filter", {"case": 123})
+    assert kiwi.writes == [] and kiwi.db == before
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize(("status", "disabled_exists", "confirmed"), [
+    ("PROPOSED", True, False), ("DISABLED", True, True), ("PROPOSED", False, False),
+])
+def test_delete_permanent_requires_already_nonconfirmed_disabled(removable_kiwi, dry_run, status,
+                                                                disabled_exists, confirmed):
+    kiwi, ctx = removable_kiwi
+    kiwi._save_case(kiwi.db["TestCase"][0], {"case_status": 3 if status == "DISABLED" else 2})
+    kiwi.db["TestCaseStatus"][2]["is_confirmed"] = confirmed
+    if not disabled_exists:
+        del kiwi.db["TestCaseStatus"][2]
+    before = deepcopy(kiwi.db)
+    with pytest.raises(ValueError, match=f"currently has status {status}") as exc:
+        asyncio.run(delete_test_case(ctx, "KPWEB", 123, permanent=True, dry_run=dry_run))
+    message = str(exc.value)
+    assert "is_confirmed=false" in message and "Nothing changed" in message
+    assert "first use permanent=false, dry_run=false" in message and "then use permanent=true" in message
+    assert kiwi.writes == [] and kiwi.db == before
+
+
+def test_delete_permanent_rechecks_then_removes_with_exact_guard(removable_kiwi, monkeypatch):
+    kiwi, ctx = removable_kiwi
+    other_case = {**kiwi.db["TestCase"][0], "id": 124}
+    kiwi.db["TestCase"].append(other_case)
+    kiwi.db["TestExecution"] = [{"id": 55, "case": 124, "run": 11}]
+    call = kiwi.call
+    methods = []
+
+    def record(method, *args):
+        methods.append(method)
+        return call(method, *args)
+
+    monkeypatch.setattr(kiwi, "call", record)
+    result = asyncio.run(delete_test_case(ctx, "KPWEB", 123, permanent=True, dry_run=False))
+    assert result == "PERMANENTLY REMOVED - test case #123 (Login success) in KPWEB."
+    assert methods[-4:] == ["Product.filter", "TestCase.filter", "TestExecution.filter", "TestCase.remove"]
+    assert kiwi.reads.count(("TestExecution.filter", {"case": 123})) == 2
+    assert kiwi.reads.count(("TestCase.filter", {"id": 123, "category__product": 10})) == 2
+    assert kiwi.writes == [("TestCase.remove", ({"pk": 123, "category__product": 10,
+                                                "case_status": 3, "executions__isnull": True},))]
+    assert kiwi.db["TestCase"] == [other_case]
+    assert kiwi.db["TestExecution"] == [{"id": 55, "case": 124, "run": 11}]
+
+
+@pytest.mark.parametrize("change", ["execution", "case status", "status confirmation", "product"])
+def test_delete_permanent_refuses_changes_between_reads(removable_kiwi, monkeypatch, change):
+    kiwi, ctx = removable_kiwi
+    call = kiwi.call
+
+    def change_after_first_reads(method, *args):
+        result = call(method, *args)
+        if method == "TestCaseStatus.filter" and kiwi.reads.count((method, args[0])) == 1:
+            if change == "execution":
+                kiwi.db["TestExecution"].append({"id": 30, "case": 123, "run": 11})
+            elif change == "case status":
+                kiwi._save_case(kiwi.db["TestCase"][0], {"case_status": 1})
+            elif change == "status confirmation":
+                kiwi.db["TestCaseStatus"][2]["is_confirmed"] = True
+            else:
+                kiwi.db["TestCase"][0]["category__product"] = 11
+        return result
+
+    monkeypatch.setattr(kiwi, "call", change_after_first_reads)
+    messages = {"execution": "1 execution(s) in run IDs 11", "case status": "currently has status CONFIRMED",
+                "status confirmation": "status must have is_confirmed=false", "product": "not found in product"}
+    with pytest.raises(ValueError) as exc:
+        asyncio.run(delete_test_case(ctx, "KPWEB", 123, permanent=True, dry_run=False))
+    assert messages[change] in str(exc.value)
+    assert kiwi.writes == []
+
+
+@pytest.mark.parametrize(("method", "occurrence", "dry_run", "response"), [
+    ("Product.filter", 1, False, {}),
+    ("Product.filter", 2, False, [{"id": True}]),
+    ("Product.filter", 2, False, [{"id": 10}]),
+    ("TestCase.filter", 1, False, [{"id": 123}, {"id": 123}]),
+    ("TestCase.filter", 2, False, [{"id": 123, "case_status": 3}]),
+    ("TestExecution.filter", 1, False, None),
+    ("TestExecution.filter", 2, False, [{"id": 1, "case": 123}]),
+    ("TestCaseStatus.filter", 1, False, [{"id": 3, "name": "DISABLED", "is_confirmed": 0}]),
+    ("TestCaseStatus.filter", 2, False, KiwiError("read failed")),
+    ("TestExecution.filter", 2, False, KiwiError("read failed")),
+    ("TestPlan.filter", 1, True, None),
+    ("Tag.filter", 1, True, [{}]),
+])
+def test_delete_permanent_fails_closed_on_reads(removable_kiwi, monkeypatch, method, occurrence, dry_run, response):
+    kiwi, ctx = removable_kiwi
+    call = kiwi.call
+    seen = 0
+
+    def read(method_name, *args):
+        nonlocal seen
+        if method_name == method:
+            seen += 1
+            if seen == occurrence:
+                if isinstance(response, Exception):
+                    raise response
+                return response
+        return call(method_name, *args)
+
+    monkeypatch.setattr(kiwi, "call", read)
+    with pytest.raises((ValueError, KiwiError), match=f"Unexpected response from {method}|read failed"):
+        asyncio.run(delete_test_case(ctx, "KPWEB", 123, permanent=True, dry_run=dry_run))
+    assert seen == occurrence and kiwi.writes == []
+
+
+@pytest.mark.parametrize("response", [
+    [0, {}], None, 1, [2, {"testcases.TestCase": 2}], [1, {"testcases.TestCase": True}],
+    [1, {"testcases.TestCase": "1"}], [0, {"testcases.TestCase": 1}], [1, {"testcases.Property": 1}],
+    KiwiError("connection dropped"),
+])
+def test_delete_permanent_reports_unconfirmed_remove(removable_kiwi, monkeypatch, response):
+    kiwi, ctx = removable_kiwi
+    call = kiwi.call
+    attempts = []
+    before = deepcopy(kiwi.db)
+
+    def remove(method, *args):
+        if method != "TestCase.remove":
+            return call(method, *args)
+        attempts.append(args)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    monkeypatch.setattr(kiwi, "call", remove)
+    with pytest.raises(ValueError, match="Kiwi did not confirm permanent removal of test case #123") as exc:
+        asyncio.run(delete_test_case(ctx, "KPWEB", 123, permanent=True, dry_run=False))
+    message = str(exc.value)
+    assert "Check with get_test_case before retrying" in message and "PERMANENTLY REMOVED" not in message
+    if isinstance(response, Exception):
+        assert str(response) in message and exc.value.__cause__ is response
+    else:
+        assert "The case may have changed or gained an execution" in message
+    assert len(attempts) == 1 and kiwi.writes == [] and kiwi.db == before
