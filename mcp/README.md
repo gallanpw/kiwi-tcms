@@ -20,6 +20,7 @@ Cara kerja: server MCP ini di-hosting di server Kiwi (`https://<domain-kiwi>/mcp
 | `get_create_format()` | Format tabel tetap untuk case baru; baca sebelum memakai `create_test_case_csv`. Hanya membaca. |
 | `get_test_case(product, case_id)` | Baca satu case beserta tag dan bagian teksnya; product harus memiliki case tersebut. |
 | `update_test_case(product, case_id, title?, priority?, status?, description?, preconditions?, postconditions?, steps?, dry_run=true)` | Ubah satu case yang sudah ada; field yang tidak dikirim tetap, pratinjau dahulu. |
+| `delete_test_case(product, case_id, permanent=false, dry_run=true)` | Nonaktifkan satu case di product pemiliknya. Penghapusan permanen bersifat opsional dan dibatasi; pratinjau dahulu. |
 
 Aturan main:
 - `dry_run=true` adalah default: hanya melaporkan apa yang akan dibuat. Tulis ke Kiwi dengan `dry_run=false` setelah laporan dicek.
@@ -85,8 +86,8 @@ url = "https://<domain-kiwi>/mcp"
 tool_timeout_sec = 120
 http_headers = { X-Kiwi-Username = "<user>", X-Kiwi-Password = "<password>", X-Zebrunner-Username = "<user zebrunner>", X-Zebrunner-Api-Token = "<token>" }
 
-# Tool baca boleh langsung disetujui. Tool impor, create_test_case, create_test_case_csv tetap perlu persetujuan manual:
-# layar persetujuan menampilkan dry_run, jadi penulisan ke Kiwi tidak terjadi tanpa sepengetahuanmu.
+# Tool baca boleh langsung disetujui. Tool impor, create_test_case, create_test_case_csv, dan delete_test_case
+# tetap perlu persetujuan manual: layar persetujuan menampilkan dry_run, jadi penulisan ke Kiwi tidak terjadi tanpa sepengetahuanmu.
 [mcp_servers.kaspin-kiwi.tools.check_connection]
 approval_mode = "approve"
 [mcp_servers.kaspin-kiwi.tools.search_test_case]
@@ -150,6 +151,12 @@ Field yang tidak dikirim atau bernilai `null` tidak berubah. `description`, `pre
 Tool ini hanya mengubah satu case melalui `TestCase.update`; tidak membuat data, memindahkan category/plan, mengedit tag/automation/component/attachment, atau mengubah banyak case sekaligus.
 
 > Pakai kaspin-kiwi: baca case #123 di product KPWEB2 dengan get_test_case, lalu tampilkan preview perubahan priority menjadi High dan description menjadi "Owner login memakai akun valid". Tulis hanya setelah saya setuju.
+
+## Menonaktifkan atau menghapus satu test case
+
+Panggil `delete_test_case(product, case_id)` untuk satu case di product pemiliknya. `dry_run=true` menampilkan pratinjau. Gunakan `dry_run=false` hanya setelah pengguna setuju. Secara default (`permanent=false`), status berubah menjadi DISABLED dan riwayat eksekusi tetap tersimpan. Pulihkan status sebelumnya dengan `update_test_case(status=...)`.
+
+Gunakan `permanent=true` hanya atas permintaan eksplisit pengguna. Server harus mengaktifkan `MCP_ENABLE_DELETE` (`1`, `true`, atau `yes`). Case harus sudah berstatus DISABLED dengan `is_confirmed=false` dan tidak memiliki catatan eksekusi. Jika perlu, nonaktifkan case dulu dengan `permanent=false, dry_run=false`, lalu buat pratinjau penghapusan permanen dalam panggilan terpisah. Penghapusan permanen ikut menghapus tautan, properti, komentar, dan lampiran case, serta tidak bisa dibatalkan.
 
 ## Membuat test case baru dari file (CSV / Excel / Google Sheets)
 
