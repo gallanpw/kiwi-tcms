@@ -1,0 +1,59 @@
+"""Shared read-only MCP connection to Zebrunner's Streamable HTTP endpoint."""
+import json
+from contextlib import asynccontextmanager
+
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+
+PAGE_SIZE = 100
+
+
+class ZebrunnerError(RuntimeError):
+    pass
+
+
+class _Session:
+    """One MCP session to Zebrunner, with paging helper."""
+
+    def __init__(self, session):
+        self.s = session
+
+    async def call(self, tool, **args):
+        result = await self.s.call_tool(tool, args)
+        text = result.content[0].text if result.content else ""
+        if result.isError:
+            raise ZebrunnerError(f"Zebrunner {tool}: {text[:300]}")
+        try:
+            return json.loads(text)
+        except ValueError as exc:
+            raise ZebrunnerError(f"Zebrunner {tool} returned non-JSON: {text[:200]}") from exc
+
+    async def pages(self, tool, **args):
+        token = None
+        while True:
+            extra = {"pageToken": token} if token else {}
+            data = await self.call(tool, maxPageSize=PAGE_SIZE, **args, **extra)
+            for item in data.get("items", []):
+                yield item
+            token = (data.get("_meta") or {}).get("nextPageToken")
+            if not token:
+                return
+
+
+def _explain(exc):
+    """Unwrap exception groups from the MCP client into one readable line."""
+    while getattr(exc, "exceptions", None):
+        exc = exc.exceptions[0]
+    text = str(exc) or exc.__class__.__name__
+    if "401" in text or "403" in text:
+        text += " (check X-Zebrunner-Username / X-Zebrunner-Api-Token: an API token, not the password)"
+    return text
+
+
+@asynccontextmanager
+async def open_session(base_url, username, token):
+    endpoint = base_url.rstrip("/") + "/api/mcp"
+    headers = {"X-Zebrunner-Username": username, "X-Zebrunner-Api-Token": token}
+    async with streamablehttp_client(endpoint, headers=headers) as (read, write, _), ClientSession(read, write) as s:
+        await s.initialize()
+        yield _Session(s)

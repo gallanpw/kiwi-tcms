@@ -21,6 +21,7 @@ from .test_case.search import tools as search_tools
 from .test_case.create import tools as create_tools
 from .test_case.update import tools as update_tools
 from .test_case.delete import tools as delete_tools
+from .test_run.backup import tools as run_backup_tools
 
 logging.getLogger("httpx").setLevel(logging.WARNING)  # request URLs are noise in the client log
 
@@ -37,6 +38,7 @@ mcp = FastMCP(
         " To edit one existing case, call get_test_case first, then preview update_test_case in its owning product and write with dry_run=false only after the user agrees."
         " Use delete_test_case to remove one test case (reversible disabling by default, permanent removal only when "
         "the user explicitly asks), preview first, and write with dry_run=false only after the user agrees."
+        " To back up one Zebrunner test run into Kiwi, use import_test_run_from_zebrunner, preview first, and write only after the user agrees."
     ),
     stateless_http=True,  # credentials ride on every request; restarts do not break client sessions
     json_response=True,
@@ -53,6 +55,7 @@ search_tools.register(mcp)
 create_tools.register(mcp)
 update_tools.register(mcp)
 delete_tools.register(mcp)
+run_backup_tools.register(mcp)
 
 
 @mcp.custom_route("/mcp/health", methods=["GET"])

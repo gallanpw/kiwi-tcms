@@ -22,10 +22,12 @@ def _purge():
         del _jobs[job_id]
 
 
-def start(owner, report, work):
+def start(owner, report, work, *, formatter=None):
     """Run work() in a thread. ``report`` is the live progress dict that work() fills."""
     job_id = secrets.token_hex(4)
     job = {"id": job_id, "owner": owner, "state": "running", "report": report, "error": None, "finished": None}
+    if formatter is not None:
+        job["formatter"] = formatter
 
     def run():
         try:
@@ -34,6 +36,10 @@ def start(owner, report, work):
         except Exception as exc:  # pylint: disable=broad-except
             job["state"], job["error"] = "failed", str(exc)
         finally:
+            if formatter is not None:
+                # Keep the rendered report without retaining credentials captured by the formatter.
+                rendered = formatter(report)
+                job["formatter"] = lambda _: rendered
             job["finished"] = time.time()
 
     with _lock:
