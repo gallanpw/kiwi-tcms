@@ -1,18 +1,21 @@
 import asyncio
 import csv
+import html
 import io
 import json
 import socket
 import threading
 import time
 from copy import deepcopy
+from datetime import timedelta
 from pathlib import Path
 
+import httpx
 import pytest
 
 from kaspin_kiwi_mcp import server
 from kaspin_kiwi_mcp.core import config, jobs
-from kaspin_kiwi_mcp.core.kiwi import KiwiError
+from kaspin_kiwi_mcp.core.kiwi import KiwiClient, KiwiError
 from kaspin_kiwi_mcp.backup_test_case import uploads
 from kaspin_kiwi_mcp.backup_test_case.formats import FormatError, cases_to_pivot, read_pivot, rows_to_pivot, write_pivot
 from kaspin_kiwi_mcp.backup_test_case.formats import (
@@ -238,8 +241,59 @@ def test_fetch_wrong_host_is_a_readable_error():
 # --------------------------------------------------------------------- import
 
 
-class FakeKiwi:
-    """In-memory Kiwi RPC for the case tools."""
+def _escape_kiwi_result(value):
+    """Mirror Kiwi's walk before JSON serialization, where tuples become arrays."""
+    if isinstance(value, dict):
+        return {key: _escape_kiwi_result(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_escape_kiwi_result(item) for item in value]
+    if isinstance(value, str):
+        return html.escape(value)
+    if isinstance(value, timedelta):
+        return value.total_seconds()
+    return value
+
+
+def test_kiwi_call_decodes_success_values_once():
+    text = "Klik \"Daftar\" & cek <b>'</b>"
+    literal = "&amp; &quot; &amp;amp; <b>&lt;</b>"
+    stored = [{"&amp;": text, "nested": [literal, {"text": text}, 3, True, None]}]
+
+    def respond(request):
+        assert request.url.path == "/json-rpc/"
+        rpc = json.loads(request.content)
+        assert rpc["method"] == "TestCase.filter"
+        assert rpc["params"] == [{"summary": text, "text": literal}]
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"],
+                                         "result": _escape_kiwi_result(stored)})
+
+    kiwi = KiwiClient("https://kiwi.invalid", "qa", "pw", transport=httpx.MockTransport(respond))
+    with kiwi.http:
+        assert kiwi.call("TestCase.filter", {"summary": text, "text": literal}) == stored
+
+
+def test_kiwi_call_preserves_errors_and_delete_counts():
+    literal = "&amp; &quot;"
+
+    def respond(request):
+        rpc = json.loads(request.content)
+        body = {"jsonrpc": "2.0", "id": rpc["id"]}
+        if rpc["method"] == "TestCase.remove":
+            body["result"] = _escape_kiwi_result((1, {"testcases.TestCase": 1}))
+        else:
+            body["error"] = {"code": -32602, "message": literal}
+        return httpx.Response(200, json=body)
+
+    kiwi = KiwiClient("https://kiwi.invalid", "qa", "pw", transport=httpx.MockTransport(respond))
+    with kiwi.http:
+        assert kiwi.call("TestCase.remove", {"pk": 1}) == [1, {"testcases.TestCase": 1}]
+        with pytest.raises(KiwiError) as exc:
+            kiwi.call("TestCase.update", 1, {})
+        assert str(exc.value) == f"TestCase.update: {literal}"
+
+
+class FakeKiwi(KiwiClient):
+    """In-memory Kiwi RPC over an HTTP transport for the case tools."""
 
     CASE_DEPENDENTS = {
         "TestCaseTag": "testcases.TestCaseTag",
@@ -252,6 +306,7 @@ class FakeKiwi:
     }
 
     def __init__(self):
+        super().__init__("https://kiwi.invalid", "qa", "pw", transport=httpx.MockTransport(self._respond))
         self.db = {
             "PlanType": [{"id": 1, "name": "Function"}],
             "TestCaseStatus": [{"id": 1, "name": "CONFIRMED", "is_confirmed": True},
@@ -265,9 +320,11 @@ class FakeKiwi:
         self.reads = []
         self.n = 100
 
-    def first(self, method, query):
-        hits = self._filter(method, query)
-        return hits[0] if hits else None
+    def _respond(self, request):
+        rpc = json.loads(request.content)
+        result = self._dispatch(rpc["method"], *rpc["params"])
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"],
+                                         "result": _escape_kiwi_result(result)})
 
     def _filter(self, method, query):
         self.reads.append((method, query))
@@ -307,7 +364,7 @@ class FakeKiwi:
             raise ValueError(f"Unsupported TestCase.remove lookup: {query}")
         matched = [row for row in self.db["TestCase"] if self._case_matches(row, query)]
         if not matched:
-            return [0, {}]
+            return 0, {}
         ids = {row["id"] for row in matched}
         counts = {"testcases.TestCase": len(matched)}
         plan_links = sum(len(row.get("plans", [])) for row in matched)
@@ -327,9 +384,11 @@ class FakeKiwi:
             removed = len(before) - len(self.db[kind])
             if removed and label:
                 counts[label] = removed
-        return [sum(counts.values()), counts]
+        return sum(counts.values()), counts
 
-    def call(self, method, *args):
+    def _dispatch(self, method, *args):
+        if method == "Auth.login":
+            return "fake-session-id"
         kind, action = method.split(".")
         if action == "filter":
             return self._filter(method, args[0])
@@ -731,7 +790,7 @@ def tool_kiwi(monkeypatch):
 
     async def login(creds):
         assert creds.kiwi == ["qa", "pw"]
-        return kiwi
+        return kiwi.login()
 
     for module in (backup, create, search):
         monkeypatch.setattr(module, "_login", login)
@@ -749,9 +808,12 @@ def test_search_filters_output_and_truncation(tool_kiwi, monkeypatch, filtered):
         for n in (3, 1, 2)
     ]
     calls = []
+    call_kiwi = kiwi.call
 
-    def call(method, query):
-        calls.append((method, query))
+    def call(method, *params):
+        if method != "TestCase.filter":
+            return call_kiwi(method, *params)
+        calls.append((method, params[0]))
         return rows
 
     monkeypatch.setattr(kiwi, "call", call)
@@ -770,11 +832,10 @@ def test_search_filters_output_and_truncation(tool_kiwi, monkeypatch, filtered):
 
 
 @pytest.mark.parametrize("limit", [1, 100])
-def test_search_no_matches_and_limit_endpoints(tool_kiwi, monkeypatch, limit):
+def test_search_no_matches_and_limit_endpoints(tool_kiwi, limit):
     from kaspin_kiwi_mcp.search_test_case.tools import search_test_case
 
     kiwi, ctx = tool_kiwi
-    monkeypatch.setattr(kiwi, "call", lambda *args: [])
     assert asyncio.run(search_test_case(ctx, "P", limit=limit)) == "Found 0 case(s) in P"
     assert kiwi.writes == []
 
@@ -1298,7 +1359,7 @@ def update_kiwi(tool_kiwi, monkeypatch):
 
     async def login(creds):
         assert creds.kiwi == ["qa", "pw"]
-        return kiwi
+        return kiwi.login()
 
     monkeypatch.setattr(update_tools, "_login", login)
     return kiwi, ctx
@@ -1992,3 +2053,114 @@ def test_delete_permanent_reports_unconfirmed_remove(removable_kiwi, monkeypatch
     else:
         assert "The case may have changed or gained an execution" in message
     assert len(attempts) == 1 and kiwi.writes == [] and kiwi.db == before
+
+
+# -------------------------------------------------------------- Kiwi escaping
+
+
+RPC_TEXT = "Klik \"Daftar\" & cek <b>'</b>"
+RPC_LITERAL = "<b>&amp; &quot; &amp;amp;</b>"
+RPC_PARTS = {
+    "desc": f"Description {RPC_TEXT}",
+    "pre": f"A & B\nSetup {RPC_LITERAL}",
+    "post": f"Cleanup {RPC_TEXT}",
+    "steps": [(f"Do {RPC_TEXT}", f"See {RPC_LITERAL}"), ("Next", "Done")],
+}
+
+
+@pytest.fixture
+def escaped_kiwi(removable_kiwi):
+    kiwi, ctx = removable_kiwi
+    kiwi.db["TestCase"][0].update(summary=RPC_TEXT, category__name=f"Category {RPC_TEXT}",
+                                  text=case_text(RPC_PARTS).strip())
+    kiwi.db["TestPlan"][0]["name"] = f"Plan {RPC_TEXT}"
+    kiwi.db["Tag"][0]["name"] = f"Tag {RPC_TEXT}"
+    return kiwi, ctx
+
+
+def test_tools_show_decoded_kiwi_fields_in_reads_and_previews(escaped_kiwi):
+    from kaspin_kiwi_mcp.search_test_case.tools import search_test_case
+
+    kiwi, ctx = escaped_kiwi
+    read = asyncio.run(update_tools.get_test_case(ctx, "KPWEB", 123))
+    for field in (f"title: {RPC_TEXT}", f"category: Category {RPC_TEXT}", f"tags: Tag {RPC_TEXT}",
+                  f"  {RPC_PARTS['desc']}", f"  Setup {RPC_LITERAL}", f"action: Do {RPC_TEXT}",
+                  f"expected: See {RPC_LITERAL}", f"  {RPC_PARTS['post']}"):
+        assert field in read
+
+    search = asyncio.run(search_test_case(ctx, "KPWEB", category=f"Category {RPC_TEXT}"))
+    assert f"Category {RPC_TEXT} | {RPC_TEXT}" in search
+    preview = asyncio.run(update_tools.update_test_case(ctx, "KPWEB", 123, title="New", description="New"))
+    assert f"title: {json.dumps(RPC_TEXT)} -> \"New\"" in preview
+    assert f"before: {RPC_PARTS['desc']}" in preview
+    deletion = asyncio.run(delete_test_case(ctx, "KPWEB", 123, permanent=True))
+    for field in (f"title: {RPC_TEXT}", f"category: Category {RPC_TEXT}",
+                  f"plans: Plan {RPC_TEXT} (#20)", f"tags: Tag {RPC_TEXT}"):
+        assert field in deletion
+    assert kiwi.writes == []
+
+
+def test_partial_updates_preserve_other_kiwi_sections_and_literal_entities(escaped_kiwi):
+    kiwi, ctx = escaped_kiwi
+    for description in (f"Changed {RPC_TEXT}", f"Changed again {RPC_LITERAL}"):
+        result = asyncio.run(update_tools.update_test_case(ctx, "KPWEB", 123, description=description, dry_run=False))
+        assert result.startswith("UPDATED")
+        expected = case_text({**RPC_PARTS, "desc": description})
+        assert kiwi.writes[-1] == ("TestCase.update", (123, {"text": expected}))
+        assert kiwi.db["TestCase"][0]["text"] == expected.strip()
+    assert len(kiwi.writes) == 2
+
+
+@pytest.mark.parametrize("same_values", [
+    {"title": RPC_TEXT},
+    {"description": RPC_PARTS["desc"], "preconditions": RPC_PARTS["pre"], "postconditions": RPC_PARTS["post"],
+     "steps": [{"action": action, "expected": expected} for action, expected in RPC_PARTS["steps"]]},
+])
+def test_update_unchanged_kiwi_title_or_sections_is_noop(escaped_kiwi, same_values):
+    kiwi, ctx = escaped_kiwi
+    result = asyncio.run(update_tools.update_test_case(ctx, "KPWEB", 123, **same_values, dry_run=False))
+    assert result == "No changes: test case #123 already has these values."
+    assert kiwi.writes == []
+
+
+def test_raw_kiwi_text_preview_and_full_replacement(escaped_kiwi):
+    kiwi, ctx = escaped_kiwi
+    row = kiwi.db["TestCase"][0]
+    raw = row["text"] = f"Legacy {RPC_TEXT} {RPC_LITERAL}"
+    read = asyncio.run(update_tools.get_test_case(ctx, "KPWEB", 123))
+    assert "text format: raw" in read and f"raw text: {raw}" in read
+    replacements = {"description": RPC_TEXT, "preconditions": RPC_LITERAL, "postconditions": "",
+                    "steps": [{"action": RPC_LITERAL, "expected": RPC_TEXT}]}
+    preview = asyncio.run(update_tools.update_test_case(ctx, "KPWEB", 123, **replacements))
+    assert f"before (raw text): {raw}" in preview
+    assert kiwi.writes == [] and row["text"] == raw
+    asyncio.run(update_tools.update_test_case(ctx, "KPWEB", 123, **replacements, dry_run=False))
+    assert row["text"] == case_text({"desc": RPC_TEXT, "pre": RPC_LITERAL,
+                                    "steps": [(RPC_LITERAL, RPC_TEXT)]}).strip()
+
+
+@pytest.mark.parametrize("importing", [False, True])
+def test_create_and_import_preserve_source_characters_and_dedupe(tool_kiwi, importing):
+    from kaspin_kiwi_mcp.backup_test_case.tools import import_cases
+    from kaspin_kiwi_mcp.create_test_case.tools import create_test_case
+
+    kiwi, ctx = tool_kiwi
+    tool = import_cases if importing else create_test_case
+    suite = "Suite & \"quotes\" 'apostrophe' &amp;"
+    key = "K-&\"'&quot;"
+    cases = [{"suite_path": suite, "title": RPC_TEXT, "key": key, "description": RPC_LITERAL}]
+    if not importing:
+        cases.append({"suite_path": suite, "title": f"Keyless {RPC_TEXT}"})
+    first = asyncio.run(tool(ctx, product="P", cases=cases, dry_run=False))
+    assert f"cases created: {len(cases)}" in first
+    assert [row["name"] for row in kiwi.db["TestPlan"]] == [suite]
+    assert [row["name"] for row in kiwi.db["Category"]] == [suite]
+    assert [row["name"] for row in kiwi.db["Tag"]] == [key]
+    assert [row["summary"] for row in kiwi.db["TestCase"]] == [case["title"] for case in cases]
+    assert kiwi.db["TestCase"][0]["text"] == f"**Description**\n\n{RPC_LITERAL}"
+    before = deepcopy(kiwi.db)
+    kiwi.writes.clear()
+    second = asyncio.run(tool(ctx, product="P", cases=cases, dry_run=False))
+    assert "test plans to create: 0" in second and "cases created: 0" in second
+    assert f"cases already in Kiwi (skipped): {len(cases)}" in second
+    assert kiwi.writes == [] and kiwi.db == before
