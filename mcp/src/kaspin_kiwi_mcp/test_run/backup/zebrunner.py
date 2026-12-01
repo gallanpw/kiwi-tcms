@@ -1,0 +1,59 @@
+"""Read one Zebrunner test run and its execution list."""
+import re
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+from ...core import zebrunner
+from ...core.runtime import _redact_secrets
+
+RUN_PATH = re.compile(r"/projects/([^/\s]+)/test-runs/([0-9]+)/?")
+
+
+@dataclass(frozen=True)
+class RunUrl:
+    base: str
+    project: str
+    id: int
+
+    @property
+    def path(self):
+        return f"/projects/{self.project}/test-runs/{self.id}"
+
+    @property
+    def canonical(self):
+        return self.base + self.path
+
+
+def parse_url(url):
+    try:
+        parsed = urlsplit(url.strip())
+        match = RUN_PATH.fullmatch(parsed.path)
+        if (
+            parsed.scheme == "https"
+            and parsed.hostname
+            and parsed.port != 0
+            and not re.search(r"[\s\\]", parsed.netloc)
+            and parsed.username is None
+            and parsed.password is None
+            and match
+        ):
+            return RunUrl(f"{parsed.scheme}://{parsed.netloc}", match[1], int(match[2]))
+    except ValueError:
+        pass
+    raise zebrunner.ZebrunnerError("Expected a Zebrunner test run URL: https://<workspace>/projects/{KEY}/test-runs/{id}")
+
+
+async def fetch_run(base, username, token, url):
+    try:
+        async with zebrunner.open_session(base, username, token) as session:
+            run = await session.call("get_test_run", projectKey=url.project, id=url.id)
+            cases = await session.call("list_test_run_test_cases", projectKey=url.project, testRunId=url.id)
+        source, items = run["data"], cases["items"]
+        if not isinstance(source, dict) or not isinstance(items, list):
+            raise TypeError("Zebrunner returned an invalid run or execution list.")
+        return source, items
+    except Exception as exc:
+        reason = zebrunner._explain(exc)
+        if not isinstance(exc, zebrunner.ZebrunnerError):
+            reason = f"{type(exc).__name__}: {reason}"
+        raise zebrunner.ZebrunnerError(_redact_secrets(reason, token)) from None

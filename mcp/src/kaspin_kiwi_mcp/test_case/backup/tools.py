@@ -106,7 +106,7 @@ async def import_csv_text(ctx: Context, csv_text: str, product: str, dry_run: bo
 async def get_import_status(ctx: Context, job_id: str) -> str:
     """Progress and result of a background import job."""
     job = jobs.get(job_id, config.creds_from_context(ctx).kiwi[0])
-    text = format_report(job["report"])
+    text = job.get("formatter", format_report)(job["report"])
     if job["state"] == "failed":
         return f"FAILED: {job['error']}\n{text}"
     return ("done\n" if job["state"] == "done" else "running\n") + text

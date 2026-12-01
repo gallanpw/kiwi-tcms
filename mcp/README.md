@@ -1,8 +1,8 @@
 # kaspin kiwi (MCP)
 
-Salin test case dari **Zebrunner** (URL suite atau URL satu test case) ke **Kiwi TCMS**, atau upload file `.csv` / `.xlsx` / `.json`, lewat AI (Claude, Codex, Copilot, Gemini).
+Salin test case dan test run dari **Zebrunner** ke **Kiwi TCMS**, atau impor test case dari file `.csv` / `.xlsx` / `.json`, lewat AI (Claude, Codex, Copilot, Gemini).
 
-Cara kerja: server MCP ini di-hosting di server Kiwi (`https://<domain-kiwi>/mcp`). QA tidak memasang apa pun, cukup menempel config di AI-nya, mirip MCP Zebrunner. Kredensial tiap QA dikirim lewat header, jadi **author case = QA tersebut** dan izin Kiwi tetap berlaku. Cakupan saat ini: **test case** (test run menyusul).
+Cara kerja: server MCP ini di-hosting di server Kiwi (`https://<domain-kiwi>/mcp`). QA tidak memasang apa pun, cukup menempel config di AI-nya, mirip MCP Zebrunner. Kredensial tiap QA dikirim lewat header, jadi **author case = QA tersebut** dan izin Kiwi tetap berlaku.
 
 ## Tool
 
@@ -10,6 +10,7 @@ Cara kerja: server MCP ini di-hosting di server Kiwi (`https://<domain-kiwi>/mcp
 |---|---|
 | `check_connection(zebrunner_url?)` | Cek login Kiwi dan akses Zebrunner. Jalankan ini pertama kali. |
 | `import_from_zebrunner(url, dry_run=true)` | URL suite (`?suiteId=`): case dari suite itu dan semua child-nya; suite induknya hanya dibuat sebagai plan kosong (case milik induk tidak ikut, tempel URL induknya untuk itu). URL case (`?caseId=`): satu case + plan kosong untuk rantai suite induknya. |
+| `import_test_run_from_zebrunner(url, dry_run=true)` | Cadangkan satu test run beserta hasilnya ke Kiwi dari URL `https://<workspace>/projects/KEY/test-runs/395`. Pratinjau dulu, tulis setelah pengguna setuju. |
 | `get_file_format()` | Format kolom CSV/XLSX/JSON, supaya AI bisa memetakan spreadsheet apa pun. |
 | `import_cases(cases, product, dry_run=true)` | Import data langsung (maks 100 case per panggilan; file lebih besar dikirim bertahap). |
 | `import_csv_text(csv_text, product, dry_run=true)` | Import isi CSV (maks 100 case). |
@@ -27,6 +28,30 @@ Aturan main:
 - Aman diulang: case yang sudah ada dilewati (dikenali dari tag key, mis. `KPWEB2-12`).
 - Lebih dari 30 case berjalan sebagai job latar belakang; AI memantau lewat `get_import_status`. Batas 1.000 case per import.
 - Suite Zebrunner dipetakan: project -> Product, suite -> Test Plan (bertingkat), judul suite -> Category, key -> Tag, draft -> status PROPOSED.
+
+## Mencadangkan satu test run
+
+Product Kiwi bernama sama dengan key project Zebrunner harus sudah ada. Semua test case dicocokkan lewat tag key dalam product itu, termasuk draft dan DISABLED. Untuk key yang hilang, jalankan `import_from_zebrunner` terlebih dahulu. Perbaiki tag ambigu sebelum menulis.
+
+Tool memilih plan terdalam yang mencakup langsung semua case, lalu leluhur bersama terdalam. Jika keduanya tidak tersedia, tool memakai atau membuat plan tingkat atas `Zebrunner Test Runs`. Build aktif `unspecified` harus ada pada versi plan. Tool menyalin konfigurasi, environment, milestone, dan komentar hasil. Pratinjau menghitung hasil yang memiliki issue, lampiran, atau durasi. Hasil run yang masih terbuka tidak disinkronkan ulang. Ulangi impor yang terputus dengan URL yang sama untuk melanjutkannya.
+
+`KIWI_TEST_RUN_USER` menentukan executor Kiwi, default `admin`. Isinya username atau ID pengguna Kiwi dan wajib diisi. Kiwi memvalidasi akun saat penulisan. Jika executor tidak dikenal, run gagal dibuat dan plan cadangan yang baru dibuat bisa tertinggal kosong. Executor menjadi manager dan default tester run, serta assignee dan tester untuk hasil selain Untested. Login dan izin penulisan tetap memakai akun QA yang memanggil tool. Akun dalam grup Tester dapat memakai tool melalui JSON-RPC tanpa akses staff.
+
+| Zebrunner | Kiwi |
+|---|---|
+| Passed | PASSED |
+| Passed with notes | PASSED WITH NOTE |
+| Failed | FAILED |
+| Retest | RETEST |
+| Blocked | BLOCKED |
+| Skipped | WAIVED |
+| Untested | IDLE |
+| In Progress (Sedang Berjalan) | RUNNING |
+| Aborted / System Error (Error Sistem/Env) | ERROR |
+| Known Issue (Masalah Diketahui) | KNOWN ISSUE |
+| Invalid | INVALID |
+
+Administrator perlu membuat status `KNOWN ISSUE` dan `INVALID` jika belum ada. Status Zebrunner yang tidak dikenal atau status Kiwi yang dibutuhkan tetapi belum tersedia akan memblokir penulisan. Lebih dari 30 case berjalan di latar belakang dan dipantau lewat `get_import_status`. Batasnya 1.000 case per run.
 
 ## Pasang di AI
 

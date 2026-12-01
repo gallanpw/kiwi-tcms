@@ -5,20 +5,22 @@ headers X-Zebrunner-Username and X-Zebrunner-Api-Token. Result: a pivot dict (se
 Suite URLs (?suiteId=) give that suite, its child suites and its ancestors (so the plan tree
 keeps its place); case URLs (?caseId=) give one case plus the ancestors of its suite.
 """
-import json
 import re
 from dataclasses import dataclass
 from urllib.parse import parse_qs, urlparse
 
-from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+# Re-export the connection names for callers of the original module.
+from ...core.zebrunner import (
+    PAGE_SIZE as PAGE_SIZE,
+    ClientSession as ClientSession,
+    ZebrunnerError as ZebrunnerError,
+    _Session as _Session,
+    _explain as _explain,
+    open_session,
+    streamablehttp_client as streamablehttp_client,
+)
 
-PAGE_SIZE = 100
 SUITE_IDS_PER_REQUEST = 50
-
-
-class ZebrunnerError(RuntimeError):
-    pass
 
 
 @dataclass(frozen=True)
@@ -97,51 +99,10 @@ def to_pivot_case(item):
     }
 
 
-class _Session:
-    """One MCP session to Zebrunner, with paging helper."""
-
-    def __init__(self, session):
-        self.s = session
-
-    async def call(self, tool, **args):
-        result = await self.s.call_tool(tool, args)
-        text = result.content[0].text if result.content else ""
-        if result.isError:
-            raise ZebrunnerError(f"Zebrunner {tool}: {text[:300]}")
-        try:
-            return json.loads(text)
-        except ValueError as exc:
-            raise ZebrunnerError(f"Zebrunner {tool} returned non-JSON: {text[:200]}") from exc
-
-    async def pages(self, tool, **args):
-        token = None
-        while True:
-            extra = {"pageToken": token} if token else {}
-            data = await self.call(tool, maxPageSize=PAGE_SIZE, **args, **extra)
-            for item in data.get("items", []):
-                yield item
-            token = (data.get("_meta") or {}).get("nextPageToken")
-            if not token:
-                return
-
-
-def _explain(exc):
-    """Unwrap exception groups from the MCP client into one readable line."""
-    while getattr(exc, "exceptions", None):
-        exc = exc.exceptions[0]
-    text = str(exc) or exc.__class__.__name__
-    if "401" in text or "403" in text:
-        text += " (check X-Zebrunner-Username / X-Zebrunner-Api-Token: an API token, not the password)"
-    return text
-
-
 async def count_suites(base_url, username, token, project):
-    endpoint = base_url.rstrip("/") + "/api/mcp"
-    headers = {"X-Zebrunner-Username": username, "X-Zebrunner-Api-Token": token}
     try:
-        async with streamablehttp_client(endpoint, headers=headers) as (read, write, _), ClientSession(read, write) as s:
-            await s.initialize()
-            return len([x async for x in _Session(s).pages("list_test_suites", projectKey=project)])
+        async with open_session(base_url, username, token) as z:
+            return len([x async for x in z.pages("list_test_suites", projectKey=project)])
     except ZebrunnerError:
         raise
     except Exception as exc:
@@ -158,12 +119,8 @@ async def fetch_pivot(base_url, username, token, url: ZebrunnerUrl):
 
 
 async def _fetch_pivot(base_url, username, token, url: ZebrunnerUrl):
-    endpoint = base_url.rstrip("/") + "/api/mcp"
-    headers = {"X-Zebrunner-Username": username, "X-Zebrunner-Api-Token": token}
     project = url.project
-    async with streamablehttp_client(endpoint, headers=headers) as (read, write, _), ClientSession(read, write) as session:
-        await session.initialize()
-        z = _Session(session)
+    async with open_session(base_url, username, token) as z:
         suites = [s async for s in z.pages("list_test_suites", projectKey=project)]
         if url.case_id is not None:
             items = [
