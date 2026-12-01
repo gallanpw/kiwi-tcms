@@ -4,11 +4,11 @@ import os
 
 from mcp.server.fastmcp import Context
 
-from ..core import config, jobs
-from ..core.runtime import _login, _thread
+from ...core import config, jobs
+from ...core.runtime import _login, _thread
 from . import uploads, zebrunner
-from .formats import FORMAT_HELP, cases_to_pivot, read_pivot, rows_to_pivot, write_pivot
-from .importer import format_report, import_pivot, new_report
+from ..common.formats import FORMAT_HELP, cases_to_pivot, read_pivot, rows_to_pivot, write_pivot
+from ..common.importer import format_report, import_pivot, new_report
 
 
 BACKGROUND_FROM = 30  # more cases than this -> run as a background job

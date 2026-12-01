@@ -3,8 +3,8 @@ import os
 from mcp.server.fastmcp import Context
 from mcp.types import ToolAnnotations
 
-from ..core.runtime import _thread
-from ..update_test_case.tools import _field_lines, _find_case, _single_match
+from ...core.runtime import _thread
+from ..update.tools import _field_lines, _find_case, _single_match
 
 
 def _check_case(case, case_id):

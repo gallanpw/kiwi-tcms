@@ -15,12 +15,12 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import JSONResponse
 
 from .core import config
-from .backup_test_case import tools
-from .backup_test_case.tools import register_upload as _register_upload
-from .search_test_case import tools as search_tools
-from .create_test_case import tools as create_tools
-from .update_test_case import tools as update_tools
-from .delete_test_case import tools as delete_tools
+from .test_case.backup import tools
+from .test_case.backup.tools import register_upload as _register_upload
+from .test_case.search import tools as search_tools
+from .test_case.create import tools as create_tools
+from .test_case.update import tools as update_tools
+from .test_case.delete import tools as delete_tools
 
 logging.getLogger("httpx").setLevel(logging.WARNING)  # request URLs are noise in the client log
 

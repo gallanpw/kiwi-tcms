@@ -16,13 +16,13 @@ import pytest
 from kaspin_kiwi_mcp import server
 from kaspin_kiwi_mcp.core import config, jobs
 from kaspin_kiwi_mcp.core.kiwi import KiwiClient, KiwiError
-from kaspin_kiwi_mcp.backup_test_case import uploads
-from kaspin_kiwi_mcp.backup_test_case.formats import FormatError, cases_to_pivot, read_pivot, rows_to_pivot, write_pivot
-from kaspin_kiwi_mcp.backup_test_case.formats import (
+from kaspin_kiwi_mcp.test_case.backup import uploads
+from kaspin_kiwi_mcp.test_case.common.formats import FormatError, cases_to_pivot, read_pivot, rows_to_pivot, write_pivot
+from kaspin_kiwi_mcp.test_case.common.formats import (
     CREATE_COLUMNS, CREATE_EXTRA_COLUMNS, CREATE_FORMAT_HELP, csv_text_to_rows, group_create_rows,
 )
-from kaspin_kiwi_mcp.backup_test_case.importer import case_text, import_pivot, new_report
-from kaspin_kiwi_mcp.backup_test_case.zebrunner import (
+from kaspin_kiwi_mcp.test_case.common.importer import case_text, import_pivot, new_report
+from kaspin_kiwi_mcp.test_case.backup.zebrunner import (
     ZebrunnerError,
     ZebrunnerUrl,
     _explain,
@@ -30,7 +30,7 @@ from kaspin_kiwi_mcp.backup_test_case.zebrunner import (
     fetch_pivot,
     parse_url,
 )
-from kaspin_kiwi_mcp.delete_test_case.tools import delete_test_case
+from kaspin_kiwi_mcp.test_case.delete.tools import delete_test_case
 
 PIVOT = {
     "product": "KPPOS",
@@ -450,7 +450,7 @@ def test_import_dry_run_writes_nothing():
 
 
 def test_dry_run_warns_when_product_would_be_created():
-    from kaspin_kiwi_mcp.backup_test_case.importer import format_report
+    from kaspin_kiwi_mcp.test_case.common.importer import format_report
 
     kiwi = FakeKiwi()
     report = import_pivot(kiwi, PIVOT, dry_run=True)
@@ -781,9 +781,9 @@ def test_import_plan_text_title_format():
 
 @pytest.fixture
 def tool_kiwi(monkeypatch):
-    from kaspin_kiwi_mcp.backup_test_case import tools as backup
-    from kaspin_kiwi_mcp.create_test_case import tools as create
-    from kaspin_kiwi_mcp.search_test_case import tools as search
+    from kaspin_kiwi_mcp.test_case.backup import tools as backup
+    from kaspin_kiwi_mcp.test_case.create import tools as create
+    from kaspin_kiwi_mcp.test_case.search import tools as search
 
     kiwi = FakeKiwi()
     kiwi.db["Product"].append({"id": 10, "name": "P"})
@@ -799,7 +799,7 @@ def tool_kiwi(monkeypatch):
 
 @pytest.mark.parametrize("filtered", [False, True])
 def test_search_filters_output_and_truncation(tool_kiwi, monkeypatch, filtered):
-    from kaspin_kiwi_mcp.search_test_case.tools import search_test_case
+    from kaspin_kiwi_mcp.test_case.search.tools import search_test_case
 
     kiwi, ctx = tool_kiwi
     rows = [
@@ -833,7 +833,7 @@ def test_search_filters_output_and_truncation(tool_kiwi, monkeypatch, filtered):
 
 @pytest.mark.parametrize("limit", [1, 100])
 def test_search_no_matches_and_limit_endpoints(tool_kiwi, limit):
-    from kaspin_kiwi_mcp.search_test_case.tools import search_test_case
+    from kaspin_kiwi_mcp.test_case.search.tools import search_test_case
 
     kiwi, ctx = tool_kiwi
     assert asyncio.run(search_test_case(ctx, "P", limit=limit)) == "Found 0 case(s) in P"
@@ -841,7 +841,7 @@ def test_search_no_matches_and_limit_endpoints(tool_kiwi, limit):
 
 
 def test_search_unknown_product(tool_kiwi):
-    from kaspin_kiwi_mcp.search_test_case.tools import search_test_case
+    from kaspin_kiwi_mcp.test_case.search.tools import search_test_case
 
     kiwi, ctx = tool_kiwi
     with pytest.raises(ValueError) as exc:
@@ -852,7 +852,7 @@ def test_search_unknown_product(tool_kiwi):
 
 @pytest.mark.parametrize("limit", [0, -1, 101])
 def test_search_invalid_limit(tool_kiwi, limit):
-    from kaspin_kiwi_mcp.search_test_case.tools import search_test_case
+    from kaspin_kiwi_mcp.test_case.search.tools import search_test_case
 
     kiwi, ctx = tool_kiwi
     with pytest.raises(ValueError, match="^limit must be between 1 and 100$"):
@@ -861,7 +861,7 @@ def test_search_invalid_limit(tool_kiwi, limit):
 
 
 def test_create_defaults_drafts_and_preserves_explicit_false(tool_kiwi):
-    from kaspin_kiwi_mcp.create_test_case.tools import create_test_case
+    from kaspin_kiwi_mcp.test_case.create.tools import create_test_case
 
     kiwi, ctx = tool_kiwi
     cases = [{"suite_path": "Login", "title": "Draft"},
@@ -878,7 +878,7 @@ def test_create_defaults_drafts_and_preserves_explicit_false(tool_kiwi):
 
 @pytest.mark.parametrize("draft, status", [(None, 2), ("", 2), (False, 1), ("no", 1), ("false", 1)])
 def test_create_null_blank_and_explicit_false_drafts(tool_kiwi, draft, status):
-    from kaspin_kiwi_mcp.create_test_case.tools import create_test_case
+    from kaspin_kiwi_mcp.test_case.create.tools import create_test_case
 
     kiwi, ctx = tool_kiwi
     case = {"suite_path": "Login", "title": "Login ok", "draft": draft}
@@ -888,7 +888,7 @@ def test_create_null_blank_and_explicit_false_drafts(tool_kiwi, draft, status):
 
 
 def test_create_rejects_over_inline_limit(tool_kiwi):
-    from kaspin_kiwi_mcp.create_test_case.tools import create_test_case
+    from kaspin_kiwi_mcp.test_case.create.tools import create_test_case
 
     kiwi, ctx = tool_kiwi
     with pytest.raises(ValueError) as exc:
@@ -899,7 +899,7 @@ def test_create_rejects_over_inline_limit(tool_kiwi):
 
 @pytest.mark.parametrize("dry_run", [True, False])
 def test_create_unknown_product_precheck(tool_kiwi, monkeypatch, dry_run):
-    from kaspin_kiwi_mcp.create_test_case import tools
+    from kaspin_kiwi_mcp.test_case.create import tools
 
     kiwi, ctx = tool_kiwi
 
@@ -916,8 +916,8 @@ def test_create_unknown_product_precheck(tool_kiwi, monkeypatch, dry_run):
 
 
 def test_create_background_forwards_import_options(tool_kiwi, monkeypatch):
-    from kaspin_kiwi_mcp.backup_test_case import tools as backup
-    from kaspin_kiwi_mcp.create_test_case.tools import create_test_case
+    from kaspin_kiwi_mcp.test_case.backup import tools as backup
+    from kaspin_kiwi_mcp.test_case.create.tools import create_test_case
 
     kiwi, ctx = tool_kiwi
     captured = []
@@ -1072,7 +1072,7 @@ def test_create_strict_draft_values(draft, expected):
     ("draft", "tidak", "draft 'tidak' is not valid; use yes or no"),
 ])
 def test_create_inline_strict_values_reach_caller(tool_kiwi, field, value, message):
-    from kaspin_kiwi_mcp.create_test_case.tools import create_test_case
+    from kaspin_kiwi_mcp.test_case.create.tools import create_test_case
 
     kiwi, ctx = tool_kiwi
     with pytest.raises(FormatError) as exc:
@@ -1091,7 +1091,7 @@ def test_cases_to_pivot_default_values_remain_lenient():
 
 @pytest.mark.parametrize("field, value", [("priority", "urgent"), ("draft", "tidak")])
 def test_create_csv_strict_values_reach_caller(tool_kiwi, field, value):
-    from kaspin_kiwi_mcp.create_test_case.tools import create_test_case_csv
+    from kaspin_kiwi_mcp.test_case.create.tools import create_test_case_csv
 
     kiwi, ctx = tool_kiwi
     text = _create_table_text([{"suite_path": "A", "title": "Case", field: value}])
@@ -1104,7 +1104,7 @@ def test_create_csv_strict_values_reach_caller(tool_kiwi, field, value):
 
 
 def test_create_csv_case_limit_after_grouping(tool_kiwi):
-    from kaspin_kiwi_mcp.create_test_case.tools import create_test_case_csv
+    from kaspin_kiwi_mcp.test_case.create.tools import create_test_case_csv
 
     kiwi, ctx = tool_kiwi
     text = _create_table_text([{"suite_path": "A", "title": f"Case {n}"} for n in range(101)])
@@ -1118,7 +1118,7 @@ def test_create_csv_case_limit_after_grouping(tool_kiwi):
 
 
 def test_create_csv_text_limit_before_parsing(tool_kiwi, monkeypatch):
-    from kaspin_kiwi_mcp.create_test_case import tools
+    from kaspin_kiwi_mcp.test_case.create import tools
 
     kiwi, ctx = tool_kiwi
 
@@ -1133,7 +1133,7 @@ def test_create_csv_text_limit_before_parsing(tool_kiwi, monkeypatch):
 
 
 def test_create_csv_large_cell_within_limit(tool_kiwi):
-    from kaspin_kiwi_mcp.create_test_case.tools import create_test_case_csv
+    from kaspin_kiwi_mcp.test_case.create.tools import create_test_case_csv
 
     _, ctx = tool_kiwi
     old_limit = csv.field_size_limit()
@@ -1143,7 +1143,7 @@ def test_create_csv_large_cell_within_limit(tool_kiwi):
 
 
 def test_create_csv_end_to_end(tool_kiwi):
-    from kaspin_kiwi_mcp.create_test_case.tools import create_test_case_csv
+    from kaspin_kiwi_mcp.test_case.create.tools import create_test_case_csv
 
     kiwi, ctx = tool_kiwi
     text = (Path(__file__).parents[1] / "examples/create-template.csv").read_text(encoding="utf-8")
@@ -1163,7 +1163,7 @@ def test_create_csv_end_to_end(tool_kiwi):
 
 
 def test_create_csv_no_draft_means_proposed_and_no_means_confirmed(tool_kiwi):
-    from kaspin_kiwi_mcp.create_test_case.tools import create_test_case_csv
+    from kaspin_kiwi_mcp.test_case.create.tools import create_test_case_csv
 
     kiwi, ctx = tool_kiwi
     text = "suite_path,title,draft\nA,Draft,\nA,Confirmed,no\n"
@@ -1174,7 +1174,7 @@ def test_create_csv_no_draft_means_proposed_and_no_means_confirmed(tool_kiwi):
 
 @pytest.mark.parametrize("dry_run", [True, False])
 def test_create_csv_unknown_product_no_writes(tool_kiwi, dry_run):
-    from kaspin_kiwi_mcp.create_test_case.tools import create_test_case_csv
+    from kaspin_kiwi_mcp.test_case.create.tools import create_test_case_csv
 
     kiwi, ctx = tool_kiwi
     with pytest.raises(ValueError) as exc:
@@ -1185,7 +1185,7 @@ def test_create_csv_unknown_product_no_writes(tool_kiwi, dry_run):
 
 def test_get_create_format_and_registration():
     from mcp.server.fastmcp import FastMCP
-    from kaspin_kiwi_mcp.create_test_case.tools import get_create_format, register
+    from kaspin_kiwi_mcp.test_case.create.tools import get_create_format, register
 
     assert get_create_format() == CREATE_FORMAT_HELP
     assert all(column in get_create_format() for column in CREATE_COLUMNS + CREATE_EXTRA_COLUMNS)
@@ -1315,7 +1315,7 @@ def test_create_csv_validates_named_headers_after_dropping_empty_columns(header,
 
 @pytest.mark.parametrize("suffix", [",,", ",Unnamed: 6,Unnamed: 7"])
 def test_create_csv_headerless_export_end_to_end(tool_kiwi, suffix):
-    from kaspin_kiwi_mcp.create_test_case.tools import create_test_case_csv
+    from kaspin_kiwi_mcp.test_case.create.tools import create_test_case_csv
 
     kiwi, ctx = tool_kiwi
     text = HEADERLESS_CREATE_CSV.replace("expected,,\n", f"expected{suffix}\n", 1)
@@ -1332,8 +1332,8 @@ def test_create_csv_headerless_export_end_to_end(tool_kiwi, suffix):
 
 # --------------------------------------------------------- read/update existing cases
 
-from kaspin_kiwi_mcp.update_test_case import tools as update_tools
-from kaspin_kiwi_mcp.update_test_case.text import parse_case_text
+from kaspin_kiwi_mcp.test_case.update import tools as update_tools
+from kaspin_kiwi_mcp.test_case.update.text import parse_case_text
 
 
 EDIT_PARTS = {
@@ -1670,7 +1670,7 @@ def test_update_title_collision_ignores_self(update_kiwi):
 
 
 def test_created_case_get_update_noop_with_stripped_storage(update_kiwi):
-    from kaspin_kiwi_mcp.create_test_case.tools import create_test_case
+    from kaspin_kiwi_mcp.test_case.create.tools import create_test_case
 
     kiwi, ctx = update_kiwi
     parts = {
@@ -1726,7 +1726,7 @@ def test_created_case_get_update_noop_with_stripped_storage(update_kiwi):
 
 
 def test_created_empty_case_get_and_partial_update_with_stripped_storage(update_kiwi):
-    from kaspin_kiwi_mcp.create_test_case.tools import create_test_case
+    from kaspin_kiwi_mcp.test_case.create.tools import create_test_case
 
     kiwi, ctx = update_kiwi
     asyncio.run(create_test_case(ctx, "KPWEB", [{"suite_path": "Regression", "title": "Empty case"}], dry_run=False))
@@ -2079,7 +2079,7 @@ def escaped_kiwi(removable_kiwi):
 
 
 def test_tools_show_decoded_kiwi_fields_in_reads_and_previews(escaped_kiwi):
-    from kaspin_kiwi_mcp.search_test_case.tools import search_test_case
+    from kaspin_kiwi_mcp.test_case.search.tools import search_test_case
 
     kiwi, ctx = escaped_kiwi
     read = asyncio.run(update_tools.get_test_case(ctx, "KPWEB", 123))
@@ -2141,8 +2141,8 @@ def test_raw_kiwi_text_preview_and_full_replacement(escaped_kiwi):
 
 @pytest.mark.parametrize("importing", [False, True])
 def test_create_and_import_preserve_source_characters_and_dedupe(tool_kiwi, importing):
-    from kaspin_kiwi_mcp.backup_test_case.tools import import_cases
-    from kaspin_kiwi_mcp.create_test_case.tools import create_test_case
+    from kaspin_kiwi_mcp.test_case.backup.tools import import_cases
+    from kaspin_kiwi_mcp.test_case.create.tools import create_test_case
 
     kiwi, ctx = tool_kiwi
     tool = import_cases if importing else create_test_case
