@@ -1,9 +1,21 @@
 """Minimal Kiwi TCMS JSON-RPC client (endpoint /json-rpc/, session cookie after Auth.login)."""
+import html
+
 import httpx
 
 
 class KiwiError(RuntimeError):
     pass
+
+
+def _unescape_result(value):
+    if isinstance(value, str):
+        return html.unescape(value)
+    if isinstance(value, dict):
+        return {key: _unescape_result(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_unescape_result(item) for item in value]
+    return value
 
 
 class KiwiClient:
@@ -28,7 +40,9 @@ class KiwiClient:
         body = resp.json()
         if body.get("error"):
             raise KiwiError(f"{method}: {body['error'].get('message')}")
-        return body.get("result")
+        # Kiwi escapes string values in successful replies before JSON serialization.
+        # TestCase.remove's unescaped tuple becomes an array of counts with no string values.
+        return _unescape_result(body.get("result"))
 
     def login(self):
         self._session = None
