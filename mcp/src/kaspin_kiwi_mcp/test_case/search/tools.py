@@ -1,7 +1,7 @@
 from mcp.server.fastmcp import Context
 
-from ..core import config
-from ..core.runtime import _login, _thread
+from ...core import config
+from ...core.runtime import _login, _thread
 
 
 async def search_test_case(ctx: Context, product: str, query: str = "", category: str = "", key: str = "",

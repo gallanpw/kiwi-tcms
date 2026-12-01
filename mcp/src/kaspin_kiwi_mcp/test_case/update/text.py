@@ -1,8 +1,8 @@
 """Conservative parsing and merging of the importer's case text; no I/O."""
 import re
 
-from ..backup_test_case.formats import _steps
-from ..backup_test_case.importer import case_text
+from ..common.formats import _steps
+from ..common.importer import case_text
 
 SECTIONS = ("Description", "Setup", "Actions", "Expected results", "Teardown")
 _HEADER = re.compile(r"(?:\A|\n\n)\*\*(Description|Setup|Actions|Expected results|Teardown)\*\*\n\n")

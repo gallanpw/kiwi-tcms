@@ -3,10 +3,10 @@ from functools import partial
 
 from mcp.server.fastmcp import Context
 
-from ..backup_test_case.formats import CREATE_PRIORITIES
-from ..backup_test_case.importer import PRIORITY, case_text
-from ..core import config
-from ..core.runtime import _login, _thread
+from ..common.formats import CREATE_PRIORITIES
+from ..common.importer import PRIORITY, case_text
+from ...core import config
+from ...core.runtime import _login, _thread
 from .text import merge_case_parts, parse_case_text
 
 
