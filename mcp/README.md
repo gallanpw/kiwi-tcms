@@ -10,6 +10,7 @@ Cara kerja: server MCP ini di-hosting di server Kiwi (`https://<domain-kiwi>/mcp
 |---|---|
 | `check_connection(zebrunner_url?)` | Cek login Kiwi dan akses Zebrunner. Jalankan ini pertama kali. |
 | `import_from_zebrunner(url, dry_run=true)` | URL suite (`?suiteId=`): case dari suite itu dan semua child-nya; suite induknya hanya dibuat sebagai plan kosong (case milik induk tidak ikut, tempel URL induknya untuk itu). URL case (`?caseId=`): satu case + plan kosong untuk rantai suite induknya. |
+| `backfill_from_zebrunner(url, dry_run=true)` | Lengkapi cadangan lama dari URL suite (`?suiteId=`) atau case (`?caseId=`). Pratinjau dulu, lalu tulis setelah pengguna setuju. |
 | `import_test_run_from_zebrunner(url, dry_run=true)` | Cadangkan satu test run beserta hasilnya ke Kiwi dari URL `https://<workspace>/projects/KEY/test-runs/395`. Pratinjau dulu, tulis setelah pengguna setuju. |
 | `get_file_format()` | Format kolom CSV/XLSX/JSON, supaya AI bisa memetakan spreadsheet apa pun. |
 | `import_cases(cases, product, dry_run=true)` | Import data langsung (maks 100 case per panggilan; file lebih besar dikirim bertahap). |
@@ -28,6 +29,18 @@ Aturan main:
 - Aman diulang: case yang sudah ada dilewati (dikenali dari tag key, mis. `KPWEB2-12`).
 - Lebih dari 30 case berjalan sebagai job latar belakang; AI memantau lewat `get_import_status`. Batas 1.000 case per import.
 - Suite Zebrunner dipetakan: project -> Product, suite -> Test Plan (bertingkat), judul suite -> Category, key -> Tag, draft -> status PROPOSED.
+
+## Melengkapi cadangan test case
+
+Impor Zebrunner menyalin gambar dari lampiran case, lampiran step, dan tautan gambar di teks. Satu UUID disalin sekali per case. Gambar yang berhasil dikonfirmasi di Kiwi memakai tautan relatif di teks. Gambar SVG, file di atas 5 MB, file tanpa metadata, dan file selain gambar dilewati dan dilaporkan. Pratinjau membaca metadata tanpa mengunduh isi file.
+
+`qaseTags` dan `testCategory` menjadi tag Kiwi. Nama tag lebih dari 255 karakter atau berbentuk key case dilewati dan dilaporkan. `qaseParameters` disimpan dalam blok kode di bagian **Description**. Deskripsi suite ditambahkan ke teks plan. Requirements, custom field lain yang bernilai non-default, flag deprecated, dan automation state selain `Manual` atau `Not Automated` tercantum dalam laporan sebagai data yang tidak disalin.
+
+Untuk cadangan lama, jalankan `backfill_from_zebrunner(url, dry_run=true)` dengan URL suite atau case. Periksa perubahan yang ditampilkan, lalu ulangi dengan `dry_run=false`. Tool mencocokkan case lewat tag key dalam product yang sama dan melewati case yang hilang, ambigu, atau berstatus DISABLED. Tag dan lampiran yang belum ada bisa ditambahkan meskipun teks case sudah diedit. Teks case hanya diperbarui jika masih cocok dengan hasil impor dari sumber sekarang. Deskripsi plan hanya ditambahkan jika teksnya masih persis penanda impor lama. Ulangi URL yang sama untuk melanjutkan pekerjaan yang terputus. Batas 1.000 case dan pemantauan lewat `get_import_status` berlaku juga untuk backfill.
+
+Akun QA perlu izin `attachments.add_attachment`, `attachments.view_attachment`, `testcases.add_testcasetag`, `testcases.change_testcase`, dan `testplans.change_testplan`. Izin `management.view_tag` dipakai untuk mengecek tag yang sudah terpasang. Pembuatan nama tag baru memerlukan `management.add_tag`.
+
+**Dengan konfigurasi web server saat ini, file unggahan dilayani dari path media tanpa login. Siapa pun yang memiliki URL file dapat mengunduhnya.**
 
 ## Mencadangkan satu test run
 
@@ -257,7 +270,7 @@ Terbukti di server nyata (`<domain-kiwi>`):
 - baca (pratinjau) dan **tulis** ke Kiwi: plan bertingkat, kategori, case, tag; idempoten; job latar belakang untuk suite besar (109 case dalam sekitar 1,5 menit)
 - pratinjau suite yang sama memberi hasil identik di Claude Code, Codex CLI, Claude Desktop, dan ChatGPT desktop
 
-Tes otomatis: 27 tes, termasuk server Zebrunner MCP tiruan lewat HTTP.
+Tes otomatis memakai Kiwi RPC dan Zebrunner MCP tiruan, termasuk uji transport HTTP lokal.
 
 **Belum** diuji:
 - penulisan lewat Codex CLI, Claude Desktop, dan ChatGPT desktop (baru pratinjau)

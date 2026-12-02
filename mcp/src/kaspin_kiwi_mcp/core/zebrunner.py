@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
+from mcp.types import ImageContent
 
 PAGE_SIZE = 100
 
@@ -18,15 +19,26 @@ class _Session:
     def __init__(self, session):
         self.s = session
 
-    async def call(self, tool, **args):
+    async def _content(self, tool, **args):
         result = await self.s.call_tool(tool, args)
-        text = result.content[0].text if result.content else ""
         if result.isError:
+            text = getattr(result.content[0], "text", "") if result.content else ""
             raise ZebrunnerError(f"Zebrunner {tool}: {text[:300]}")
+        return result.content
+
+    async def call(self, tool, **args):
+        content = await self._content(tool, **args)
+        text = getattr(content[0], "text", "") if content else ""
         try:
             return json.loads(text)
         except ValueError as exc:
             raise ZebrunnerError(f"Zebrunner {tool} returned non-JSON: {text[:200]}") from exc
+
+    async def image(self, uuid):
+        content = await self._content("get_image_file_content", fileUuid=uuid)
+        if len(content) != 1 or not isinstance(content[0], ImageContent):
+            raise ZebrunnerError("Zebrunner get_image_file_content did not return one image")
+        return content[0]
 
     async def pages(self, tool, **args):
         token = None
