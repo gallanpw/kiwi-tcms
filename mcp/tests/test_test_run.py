@@ -233,7 +233,7 @@ def test_new_tool_schema_and_existing_registrations():
     registered = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
     tool = registered.pop("import_test_run_from_zebrunner")
     assert set(registered) == {
-        "check_connection", "import_from_zebrunner", "get_file_format", "import_cases", "import_csv_text",
+        "check_connection", "import_from_zebrunner", "backfill_from_zebrunner", "get_file_format", "import_cases", "import_csv_text",
         "get_import_status", "search_test_case", "create_test_case", "create_test_case_csv", "get_create_format",
         "get_test_case", "update_test_case", "delete_test_case",
     }
@@ -294,7 +294,7 @@ def test_moved_connection_keeps_case_paging_and_ancestors(monkeypatch):
             ("list_test_suites", {"projectKey": "DEMO", "maxPageSize": 100}),
             ("list_test_suites", {"projectKey": "DEMO", "maxPageSize": 100, "pageToken": "next"}),
             ("list_test_cases", {"projectKey": "DEMO", "maxPageSize": 100,
-                                 "filter": expected_filter, "includeFields": "steps"}),
+                                 "filter": expected_filter, "includeFields": "steps,requirements"}),
         ]
 
 

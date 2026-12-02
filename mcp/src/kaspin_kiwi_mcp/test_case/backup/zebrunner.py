@@ -9,6 +9,8 @@ import re
 from dataclasses import dataclass
 from urllib.parse import parse_qs, urlparse
 
+from .files import FileReferences, UUID
+
 # Re-export the connection names for callers of the original module.
 from ...core.zebrunner import (
     PAGE_SIZE as PAGE_SIZE,
@@ -61,7 +63,10 @@ def build_tree(suites, root_id, with_children=True, with_ancestors=True):
         by_parent.setdefault(suite.get("parentSuiteId"), []).append(suite)
 
     def node(suite, parent):
-        return {"id": suite["id"], "parent": parent, "title": suite["title"]}
+        node = {"id": suite["id"], "parent": parent, "title": suite["title"]}
+        if suite.get("description"):
+            node["description"] = suite["description"]
+        return node
 
     result = []
     if root_id is None:
@@ -86,7 +91,8 @@ def build_tree(suites, root_id, with_children=True, with_ancestors=True):
 
 
 def to_pivot_case(item):
-    return {
+    steps = item.get("steps") or []
+    case = {
         "key": item["key"],
         "suite": item["testSuite"]["id"],
         "priority": (item.get("priority") or {}).get("name") or "Not set",
@@ -95,8 +101,20 @@ def to_pivot_case(item):
         "pre": item.get("preConditions") or "",
         "post": item.get("postConditions") or "",
         "draft": bool(item.get("draft")),
-        "steps": [[s.get("action") or "", s.get("expectedResult") or ""] for s in item.get("steps") or []],
+        "steps": [[s.get("action") or "", s.get("expectedResult") or ""] for s in steps],
     }
+    for field in ("customField", "requirements", "deprecated", "automationState"):
+        if item.get(field):
+            case[field] = item[field]
+    refs = [{"uuid": file.get("fileUuid")} for file in item.get("attachments") or []]
+    refs.extend(
+        {"uuid": file.get("fileUuid"), "step": number}
+        for number, step in enumerate(steps, 1)
+        for file in step.get("attachments") or []
+    )
+    if refs:
+        case["file_references"] = refs
+    return case
 
 
 async def count_suites(base_url, username, token, project):
@@ -109,16 +127,16 @@ async def count_suites(base_url, username, token, project):
         raise ZebrunnerError(_explain(exc)) from exc
 
 
-async def fetch_pivot(base_url, username, token, url: ZebrunnerUrl):
+async def fetch_pivot(base_url, username, token, url: ZebrunnerUrl, *, file_metadata=False, max_cases=None):
     try:
-        return await _fetch_pivot(base_url, username, token, url)
-    except ZebrunnerError:
+        return await _fetch_pivot(base_url, username, token, url, file_metadata, max_cases)
+    except (ZebrunnerError, ValueError):
         raise
     except Exception as exc:
         raise ZebrunnerError(_explain(exc)) from exc
 
 
-async def _fetch_pivot(base_url, username, token, url: ZebrunnerUrl):
+async def _fetch_pivot(base_url, username, token, url, file_metadata, max_cases):
     project = url.project
     async with open_session(base_url, username, token) as z:
         suites = [s async for s in z.pages("list_test_suites", projectKey=project)]
@@ -126,7 +144,10 @@ async def _fetch_pivot(base_url, username, token, url: ZebrunnerUrl):
             items = [
                 i
                 async for i in z.pages(
-                    "list_test_cases", projectKey=project, filter=f"id = {url.case_id}", includeFields="steps"
+                    "list_test_cases",
+                    projectKey=project,
+                    filter=f"id = {url.case_id}",
+                    includeFields="steps,requirements",
                 )
             ]
             if not items:
@@ -145,8 +166,36 @@ async def _fetch_pivot(base_url, username, token, url: ZebrunnerUrl):
                         "list_test_cases",
                         projectKey=project,
                         filter=f"testSuite.id IN ({chunk})",
-                        includeFields="steps",
+                        includeFields="steps,requirements",
                     )
                 ]
-    cases = [to_pivot_case(i) for i in items if not i.get("deleted")]
-    return {"product": project, "suites": tree, "cases": cases}
+        cases = [to_pivot_case(i) for i in items if not i.get("deleted")]
+        if max_cases is not None and len(cases) > max_cases:
+            raise ValueError(f"{len(cases)} cases is over the limit of {max_cases} per import; split the source.")
+        pivot = {"product": project, "suites": tree, "cases": cases}
+        if file_metadata:
+            references = FileReferences(base_url)
+            uuids = list(dict.fromkeys(
+                uuid for case in cases for uuid in references.for_case(case) if UUID.fullmatch(uuid)
+            ))
+            metadata = {}
+            for start in range(0, len(uuids), PAGE_SIZE):
+                batch = uuids[start : start + PAGE_SIZE]
+                try:
+                    data = await z.call("list_files_metadata", fileUuids=batch)
+                except ZebrunnerError as exc:
+                    metadata.update((uuid, {"error": str(exc)}) for uuid in batch)
+                    continue
+                metadata.update((item["uuid"].lower(), item) for item in data.get("items", ()))
+            pivot["file_metadata"] = metadata
+        return pivot
+
+
+async def fetch_image(base_url, username, token, uuid):
+    try:
+        async with open_session(base_url, username, token) as session:
+            return await session.image(uuid)
+    except ZebrunnerError:
+        raise
+    except Exception as exc:
+        raise ZebrunnerError(_explain(exc)) from exc

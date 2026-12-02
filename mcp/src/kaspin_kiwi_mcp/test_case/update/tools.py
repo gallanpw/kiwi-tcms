@@ -80,6 +80,8 @@ async def get_test_case(ctx: Context, product: str, case_id: int) -> str:
         for label, key in (("description", "desc"), ("preconditions", "pre")):
             lines.append(label + ":")
             lines.extend("  " + line for line in (parsed[key] or "(none)").split("\n"))
+        if "parameters" in parsed:
+            lines.extend(_field_lines("parameters", parsed["parameters"]))
         lines.append("steps:")
         lines.extend(_step_lines(parsed["steps"]))
         lines.append("postconditions:")
@@ -151,7 +153,7 @@ async def update_test_case(ctx: Context, product: str, case_id: int, title: str 
         merged = merge_case_parts(parsed or {"desc": "", "pre": "", "post": "", "steps": []},
                                   description=description, preconditions=preconditions,
                                   postconditions=postconditions, steps=steps)
-        new_text = case_text(merged)
+        new_text = case_text(merged, parameters=merged.get("parameters"))
         if merged != parsed and new_text.rstrip() != case["text"].rstrip():
             values["text"] = new_text
             if parsed is None:

@@ -1,3 +1,4 @@
+import asyncio
 import csv
 import io
 import os
@@ -5,8 +6,9 @@ import os
 from mcp.server.fastmcp import Context
 
 from ...core import config, jobs
-from ...core.runtime import _login, _thread
+from ...core.runtime import _login, _redact_secrets, _thread
 from . import uploads, zebrunner
+from .completeness import Backup, format_backup_report
 from ..common.formats import FORMAT_HELP, cases_to_pivot, read_pivot, rows_to_pivot, write_pivot
 from ..common.importer import format_report, import_pivot, new_report
 
@@ -19,18 +21,47 @@ UPLOAD_ENABLED = os.environ.get("MCP_ENABLE_UPLOAD", "").strip().lower() in ("1"
 
 
 # Shared with create_test_case so inline imports and background jobs use the same runner.
-async def _run_import(creds, pivot, dry_run, **import_options):
+async def _run_import(creds, pivot, dry_run, *, zebrunner_base=None, backfill=False, **import_options):
     count = len(pivot["cases"])
-    if count == 0:
+    if count == 0 and not backfill:
         return "No test cases found, nothing to do."
     if count > MAX_CASES:
         raise ValueError(f"{count} cases is over the limit of {MAX_CASES} per import; split the source.")
     kiwi = await _login(creds)
     report = new_report(pivot, dry_run)
+
+    def work():
+        if zebrunner_base is None:
+            return import_pivot(kiwi, pivot, dry_run, report, **import_options)
+        user, token = creds.zebrunner
+
+        def download(uuid):
+            # Each session belongs to this worker and closes before the file is uploaded.
+            return asyncio.run(zebrunner.fetch_image(zebrunner_base, user, token, uuid))
+
+        def redact(message):
+            return _redact_secrets(message, token, creds.kiwi[1])
+
+        backup = Backup(pivot, report, zebrunner_base, download, redact, backfill=backfill)
+        try:
+            if backfill:
+                backup.backfill(kiwi, pivot, report)
+            else:
+                import_pivot(kiwi, pivot, dry_run, report, backup=backup)
+        except Exception as exc:
+            raise RuntimeError(redact(str(exc))) from None
+        finally:
+            kiwi.http.close()
+
+    def formatter(report):
+        # The background thread can be waiting to start when the first poll arrives.
+        return format_backup_report(report) if "backup" in report else format_report(report)
+
     if count <= BACKGROUND_FROM:
-        await _thread(lambda: import_pivot(kiwi, pivot, dry_run, report, **import_options))
-        return format_report(report)
-    job_id = jobs.start(creds.kiwi[0], report, lambda: import_pivot(kiwi, pivot, dry_run, report, **import_options))
+        await _thread(work)
+        return formatter(report)
+    job_options = {"formatter": formatter} if zebrunner_base else {}
+    job_id = jobs.start(creds.kiwi[0], report, work, **job_options)
     return (
         f"{count} cases: running in the background as job {job_id} "
         f"({'dry run' if dry_run else 'writing to Kiwi'}). "
@@ -67,12 +98,31 @@ async def import_from_zebrunner(ctx: Context, url: str, dry_run: bool = True) ->
     (...?caseId=N) copies that case. Without either, the whole project.
     dry_run=true (default) only reports; call again with dry_run=false after the user agrees.
     """
-    creds = config.creds_from_context(ctx)
+    return await _zebrunner_backup(ctx, url, dry_run, backfill=False)
+
+
+async def backfill_from_zebrunner(ctx: Context, url: str, dry_run: bool = True) -> str:
+    """Complete existing Kiwi backups with images, tags, parameters and suite descriptions.
+
+    url: a Zebrunner suite URL (?suiteId=N) or single case URL (?caseId=N).
+    Changes only existing cases and plans. Edited text is preserved. Preview first, then
+    set dry_run=false after the user agrees. Use get_import_status for background jobs.
+    """
+    return await _zebrunner_backup(ctx, url, dry_run, backfill=True)
+
+
+async def _zebrunner_backup(ctx, url, dry_run, *, backfill):
     parsed = zebrunner.parse_url(url)
+    if backfill and parsed.suite_id is None and parsed.case_id is None:
+        raise ValueError("Backfill requires a Zebrunner URL with suiteId or caseId.")
+    creds = config.creds_from_context(ctx)
     base = config.check_zebrunner_host(parsed.base)
     user, token = creds.zebrunner
-    pivot = await zebrunner.fetch_pivot(base, user, token, parsed)
-    return await _run_import(creds, pivot, dry_run)
+    try:
+        pivot = await zebrunner.fetch_pivot(base, user, token, parsed, file_metadata=True, max_cases=MAX_CASES)
+    except zebrunner.ZebrunnerError as exc:
+        raise zebrunner.ZebrunnerError(_redact_secrets(str(exc), token)) from None
+    return await _run_import(creds, pivot, dry_run, zebrunner_base=base, backfill=backfill)
 
 
 def get_file_format() -> str:
@@ -115,6 +165,7 @@ async def get_import_status(ctx: Context, job_id: str) -> str:
 def register(mcp):
     mcp.tool()(check_connection)
     mcp.tool()(import_from_zebrunner)
+    mcp.tool()(backfill_from_zebrunner)
     mcp.tool()(get_file_format)
     mcp.tool()(import_cases)
     mcp.tool()(import_csv_text)

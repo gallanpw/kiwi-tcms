@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import csv
 import html
 import io
@@ -223,7 +224,7 @@ def test_fetch_suite_over_http_sends_headers_pages_and_keeps_ancestors(fake_zebr
     assert pivot["cases"][0]["steps"] == [["do", "see"]] and pivot["cases"][0]["priority"] == "High"
     assert [s["title"] for s in pivot["suites"]] == ["A", "B", "C"]  # ancestor A, suite B, child C
     assert seen["headers"][0] == ("shared-user", "my-token")
-    assert seen["filters"][0] == ("testSuite.id IN (2,3)", "steps")  # not 1: that is the ancestor
+    assert seen["filters"][0] == ("testSuite.id IN (2,3)", "steps,requirements")  # not 1: that is the ancestor
 
 
 def test_fetch_single_case_keeps_suite_chain(fake_zebrunner):
@@ -319,12 +320,19 @@ class FakeKiwi(KiwiClient):
         self.writes = []
         self.reads = []
         self.n = 100
+        self.denied = set()
 
     def _respond(self, request):
         rpc = json.loads(request.content)
-        result = self._dispatch(rpc["method"], *rpc["params"])
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"],
-                                         "result": _escape_kiwi_result(result)})
+        reply = {"jsonrpc": "2.0", "id": rpc["id"]}
+        try:
+            if rpc["method"] in self.denied:
+                raise PermissionError("Permission denied")
+            result = self._dispatch(rpc["method"], *rpc["params"])
+            reply["result"] = _escape_kiwi_result(result)
+        except (ValueError, PermissionError) as exc:
+            reply["error"] = {"message": str(exc)}
+        return httpx.Response(200, json=reply)
 
     def _filter(self, method, query):
         self.reads.append((method, query))
@@ -340,7 +348,12 @@ class FakeKiwi(KiwiClient):
             return [{**row, "case": case_id} for row in self.db[kind] if row["id"] in tag_ids]
         if kind == "TestCaseStatus" and "name__iexact" in query:
             return [row.copy() for row in self.db[kind] if row["name"].casefold() == query["name__iexact"].casefold()]
-        hits = [row.copy() for row in self.db[kind] if all(row.get(key) == value for key, value in query.items())]
+        def matches(row, key, value):
+            if key.endswith("__in"):
+                return row.get(key[:-4]) in value
+            return row.get(key) == value
+
+        hits = [row.copy() for row in self.db[kind] if all(matches(row, key, value) for key, value in query.items())]
         return sorted(hits, key=lambda row: row["id"]) if kind == "TestExecution" else hits
 
     def _case_matches(self, row, query):
@@ -355,7 +368,13 @@ class FakeKiwi(KiwiClient):
                 has_execution = any(execution["case"] == row["id"] for execution in self.db["TestExecution"])
                 if value != (not has_execution):
                     return False
-            elif row.get({"pk": "id", "tag__name": "tag"}.get(key, key)) != value:
+            elif key == "tag__name":
+                if row.get("tag") == value:
+                    continue  # legacy test fixtures seed the first tag directly
+                tag_ids = {link["tag"] for link in self.db["TestCaseTag"] if link["case"] == row["id"]}
+                if not any(tag["id"] in tag_ids and tag["name"] == value for tag in self.db["Tag"]):
+                    return False
+            elif row.get({"pk": "id"}.get(key, key)) != value:
                 return False
         return True
 
@@ -392,6 +411,10 @@ class FakeKiwi(KiwiClient):
         kind, action = method.split(".")
         if action == "filter":
             return self._filter(method, args[0])
+        if method == "TestCase.list_attachments":
+            self.reads.append((method, args[0]))
+            return [{k: v for k, v in item.items() if k != "case"}
+                    for item in self.db["Attachment"] if item["case"] == args[0]]
         self.writes.append((method, args))
         if action == "create":
             self.n += 1
@@ -400,6 +423,8 @@ class FakeKiwi(KiwiClient):
                 row["tag"] = None
                 row["plans"] = []
                 self._save_case(row, args[0])
+            if kind == "TestPlan":
+                row["text"] = row.get("text", "").strip()
             self.db[kind].append(row)
             if kind == "Product":  # real Kiwi adds this version itself
                 self.db["Version"].append({"id": self.n + 500, "product": row["id"], "value": "unspecified"})
@@ -412,9 +437,29 @@ class FakeKiwi(KiwiClient):
             return row.copy()
         if method == "TestCase.remove":
             return self._remove_cases(args[0])
+        if method == "TestPlan.update":
+            row = next(plan for plan in self.db["TestPlan"] if plan["id"] == args[0])
+            row.update({"text": args[1]["text"].strip()})
+            return row.copy()
+        if method == "TestCase.add_attachment":
+            case_id, filename, encoded = args
+            assert filename.isascii() and all(c.isalnum() or c in ".-" for c in filename)
+            content = base64.b64decode(encoded, validate=True)
+            if len(content) > 5242880 or b"<script" in content.lower() or ".exe" in filename:
+                raise ValueError("Attachment failed validation")
+            self.n += 1
+            # Simulate storage renaming every file. The response only has the final URL.
+            stem, ext = filename.rsplit(".", 1)
+            self.db["Attachment"].append({
+                "case": case_id, "pk": self.n, "url": f"https://kiwi.invalid/uploads/{stem}_stored.{ext}",
+                "owner_pk": 1, "owner_username": "qa", "date": "2026-01-01T00:00:00+00:00",
+            })
+            return None
         if method == "TestCase.add_tag":
             case_id, name = args
-            next(c for c in self.db["TestCase"] if c["id"] == case_id)["tag"] = name
+            case = next(c for c in self.db["TestCase"] if c["id"] == case_id)
+            if case["tag"] is None:
+                case["tag"] = name
             tag = next((row for row in self.db["Tag"] if row["name"] == name), None)
             if tag is None:
                 tag = {"id": max((row["id"] for row in self.db["Tag"]), default=0) + 1, "name": name}
@@ -945,7 +990,7 @@ def test_create_background_forwards_import_options(tool_kiwi, monkeypatch):
 
 def test_hosted_server_lists_case_management_with_old_tools():
     names = {t.name for t in asyncio.run(server.mcp.list_tools())}
-    assert names == {"check_connection", "import_from_zebrunner", "get_file_format", "import_cases",
+    assert names == {"check_connection", "import_from_zebrunner", "backfill_from_zebrunner", "get_file_format", "import_cases",
                      "import_csv_text", "get_import_status", "search_test_case", "create_test_case",
                      "create_test_case_csv", "get_create_format", "get_test_case", "update_test_case",
                      "delete_test_case", "import_test_run_from_zebrunner"}
