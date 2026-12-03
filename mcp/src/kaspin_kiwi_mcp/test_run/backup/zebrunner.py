@@ -9,6 +9,10 @@ from ...core.runtime import _redact_secrets
 RUN_PATH = re.compile(r"/projects/([^/\s]+)/test-runs/([0-9]+)/?")
 
 
+def run_path(project, run_id):
+    return f"/projects/{project}/test-runs/{run_id}"
+
+
 @dataclass(frozen=True)
 class RunUrl:
     base: str
@@ -17,7 +21,7 @@ class RunUrl:
 
     @property
     def path(self):
-        return f"/projects/{self.project}/test-runs/{self.id}"
+        return run_path(self.project, self.id)
 
     @property
     def canonical(self):

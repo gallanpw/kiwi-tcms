@@ -12,10 +12,11 @@ Cara kerja: server MCP ini di-hosting di server Kiwi (`https://<domain-kiwi>/mcp
 | `import_from_zebrunner(url, dry_run=true)` | URL suite (`?suiteId=`): case dari suite itu dan semua child-nya; suite induknya hanya dibuat sebagai plan kosong (case milik induk tidak ikut, tempel URL induknya untuk itu). URL case (`?caseId=`): satu case + plan kosong untuk rantai suite induknya. |
 | `backfill_from_zebrunner(url, dry_run=true)` | Lengkapi cadangan lama dari URL suite (`?suiteId=`) atau case (`?caseId=`). Pratinjau dulu, lalu tulis setelah pengguna setuju. |
 | `import_test_run_from_zebrunner(url, dry_run=true)` | Cadangkan satu test run beserta hasilnya ke Kiwi dari URL `https://<workspace>/projects/KEY/test-runs/395`. Pratinjau dulu, tulis setelah pengguna setuju. |
+| `backup_coverage(project?, suite?, show_all=false, refresh=false)` | Lihat cakupan cadangan case, suite, dan run Zebrunner di Kiwi. Hanya membaca. |
 | `get_file_format()` | Format kolom CSV/XLSX/JSON, supaya AI bisa memetakan spreadsheet apa pun. |
 | `import_cases(cases, product, dry_run=true)` | Import data langsung (maks 100 case per panggilan; file lebih besar dikirim bertahap). |
 | `import_csv_text(csv_text, product, dry_run=true)` | Import isi CSV (maks 100 case). |
-| `get_import_status(job_id)` | Progres import besar. |
+| `get_import_status(job_id)` | Progres impor besar atau laporan cakupan cadangan. |
 | `search_test_case(product, query?, category?, key?, status?, limit=20)` | Cari case yang sudah ada di Kiwi; hanya membaca, maks 100 hasil. |
 | `create_test_case(product, cases, dry_run=true)` | Buat case baru di Kiwi (maks 100); pratinjau dulu, draft (PROPOSED) secara default, key opsional. Product harus sudah ada; tool ini tidak membuat Product. |
 | `create_test_case_csv(product, csv_text, dry_run=true)` | Buat case baru dari tabel CSV/Excel/Google Sheets yang dibaca AI dan dikirim sebagai teks (maks 100 case, 1.000.000 karakter). |
@@ -65,6 +66,22 @@ Tool memilih plan terdalam yang mencakup langsung semua case, lalu leluhur bersa
 | Invalid | INVALID |
 
 Administrator perlu membuat status `KNOWN ISSUE` dan `INVALID` jika belum ada. Status Zebrunner yang tidak dikenal atau status Kiwi yang dibutuhkan tetapi belum tersedia akan memblokir penulisan. Lebih dari 30 case berjalan di latar belakang dan dipantau lewat `get_import_status`. Batasnya 1.000 case per run.
+
+## Melihat cakupan cadangan
+
+> Pakai kaspin-kiwi. Berapa persen sudah dibackup di semua project?
+
+> Tampilkan progres cadangan KPWEB, termasuk suite yang sudah lengkap.
+
+> Cek cadangan suite ini dengan data Zebrunner terbaru. https://example.zebrunner.com/projects/KPWEB/test-cases?suiteId=8
+
+```text
+KPAPI   case 0/12 (0%)         suite 0/3 (0%)       run 0/0 (-)
+KPWEB   case 1425/5000 (28%)   suite 165/301 (54%)   run 3/40 (7%), 1 terpotong
+Data Zebrunner: diambil baru saja. refresh=true untuk ambil ulang. Data Kiwi dibaca langsung.
+```
+
+Suite lengkap jika semua case aktif dan plan di seluruh cabangnya sudah ada di Kiwi. Total run tersedia di tingkat project. Gunakan `show_all=true` untuk menampilkan suite lengkap dan `refresh=true` untuk mengambil ulang data Zebrunner sebelum cache 10 menit kedaluwarsa. Jika tool memberi ID job, ambil laporan dengan `get_import_status`.
 
 ## Pasang di AI
 
