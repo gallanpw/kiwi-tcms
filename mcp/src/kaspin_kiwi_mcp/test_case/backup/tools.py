@@ -155,11 +155,20 @@ async def import_csv_text(ctx: Context, csv_text: str, product: str, dry_run: bo
 
 async def get_import_status(ctx: Context, job_id: str) -> str:
     """Progress and result of a background import job."""
-    job = jobs.get(job_id, config.creds_from_context(ctx).kiwi[0])
+    creds = config.creds_from_context(ctx)
+    owner, password = creds.kiwi
+    job = jobs.get(job_id, owner)
+    if job.get("requires_login"):
+        try:
+            kiwi = await _login(creds)
+            await _thread(kiwi.http.close)
+        except Exception as exc:
+            raise RuntimeError(_redact_secrets(str(exc), password, creds.values.get("zebrunner_token"))) from None
+    state = job["state"]
     text = job.get("formatter", format_report)(job["report"])
-    if job["state"] == "failed":
+    if state == "failed":
         return f"FAILED: {job['error']}\n{text}"
-    return ("done\n" if job["state"] == "done" else "running\n") + text
+    return ("done\n" if state == "done" else "running\n") + text
 
 
 def register(mcp):

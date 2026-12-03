@@ -52,13 +52,14 @@ class _Session:
                 return
 
 
-def _explain(exc):
+def _explain(exc, *, auth_hint=True):
     """Unwrap exception groups from the MCP client into one readable line."""
     while getattr(exc, "exceptions", None):
         exc = exc.exceptions[0]
     text = str(exc) or exc.__class__.__name__
-    if "401" in text or "403" in text:
-        text += " (check X-Zebrunner-Username / X-Zebrunner-Api-Token: an API token, not the password)"
+    hint = " (check X-Zebrunner-Username / X-Zebrunner-Api-Token: an API token, not the password)"
+    if auth_hint and ("401" in text or "403" in text) and hint not in text:
+        text += hint
     return text
 
 

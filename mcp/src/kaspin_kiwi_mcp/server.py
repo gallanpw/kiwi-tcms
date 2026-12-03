@@ -15,6 +15,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import JSONResponse
 
 from .core import config
+from .coverage import tools as coverage_tools
 from .test_case.backup import tools
 from .test_case.backup.tools import register_upload as _register_upload
 from .test_case.search import tools as search_tools
@@ -49,6 +50,7 @@ mcp = FastMCP(
         " Use delete_test_case to remove one test case (reversible disabling by default, permanent removal only when "
         "the user explicitly asks), preview first, and write with dry_run=false only after the user agrees."
         " To back up one Zebrunner test run into Kiwi, use import_test_run_from_zebrunner, preview first, and write only after the user agrees."
+        " For backup progress across projects or in one project or suite, use the read-only backup_coverage tool and show its report verbatim in a code block."
     ),
     stateless_http=True,  # credentials ride on every request; restarts do not break client sessions
     json_response=True,
@@ -66,6 +68,7 @@ create_tools.register(mcp)
 update_tools.register(mcp)
 delete_tools.register(mcp)
 run_backup_tools.register(mcp)
+coverage_tools.register(mcp)
 
 
 @mcp.custom_route("/mcp/health", methods=["GET"])

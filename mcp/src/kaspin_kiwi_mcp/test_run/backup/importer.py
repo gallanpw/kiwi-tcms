@@ -112,12 +112,23 @@ def format_report(report):
     return "\n".join(lines)
 
 
+def _run_marker(path_pattern):
+    return re.compile(re.escape(MARKER) + r"https?://[^/\s?#]+(?:/[^\s?#]*)?(" + path_pattern + r")/?")
+
+
+def _marked_paths(run, marker):
+    for line in run["notes"].splitlines():
+        match = marker.fullmatch(line.strip())
+        if match:
+            yield match[1]
+
+
 def _find_run(kiwi, product_id, url):
     path = url.path
-    marker = re.compile(re.escape(MARKER) + r"https?://[^/\s?#]+(?:/[^\s?#]*)?" + re.escape(path) + r"/?")
+    marker = _run_marker(re.escape(path))
     matches = [
         run for run in kiwi.call("TestRun.filter", {"plan__product": product_id, "notes__contains": path})
-        if any(marker.fullmatch(line.strip()) for line in run["notes"].splitlines())
+        if next(_marked_paths(run, marker), None) is not None
     ]
     # Prefer a complete backup if there are several manually marked runs.
     for run in matches:

@@ -9,6 +9,7 @@ import threading
 import time
 from copy import deepcopy
 from datetime import timedelta
+from itertools import product
 from pathlib import Path
 
 import httpx
@@ -346,6 +347,25 @@ class FakeKiwi(KiwiClient):
             case_id = query["case"]
             tag_ids = {link["tag"] for link in self.db["TestCaseTag"] if link["case"] == case_id}
             return [{**row, "case": case_id} for row in self.db[kind] if row["id"] in tag_ids]
+        if kind == "Tag" and "case__category__product" in query:
+            case_ids = {
+                row["id"] for row in self.db["TestCase"]
+                if row["category__product"] == query["case__category__product"]
+            }
+            links = {}
+            for link in self.db["TestCaseTag"]:
+                if link["case"] in case_ids:
+                    links.setdefault(link["tag"], set()).add(link["case"])
+            return [
+                {"id": row["id"], "name": row["name"], "case": case_id, "plan": plan,
+                 "run": run, "execution": execution}
+                for row in sorted(self.db[kind], key=lambda tag: tag["id"])
+                if row["name"].startswith(query["name__startswith"])
+                for case_id, plan, run, execution in product(
+                    sorted(links.get(row["id"], ())), row.get("plans") or [None],
+                    row.get("runs") or [None], row.get("executions") or [None],
+                )
+            ]
         if kind == "TestCaseStatus" and "name__iexact" in query:
             return [row.copy() for row in self.db[kind] if row["name"].casefold() == query["name__iexact"].casefold()]
         def matches(row, key, value):
@@ -354,7 +374,9 @@ class FakeKiwi(KiwiClient):
             return row.get(key) == value
 
         hits = [row.copy() for row in self.db[kind] if all(matches(row, key, value) for key, value in query.items())]
-        return sorted(hits, key=lambda row: row["id"]) if kind == "TestExecution" else hits
+        if kind in {"TestExecution", "Product", "TestPlan"}:
+            hits.sort(key=lambda row: row["id"])
+        return hits
 
     def _case_matches(self, row, query):
         for key, value in query.items():
@@ -424,7 +446,11 @@ class FakeKiwi(KiwiClient):
                 row["plans"] = []
                 self._save_case(row, args[0])
             if kind == "TestPlan":
+                row.setdefault("parent", None)
+                row["name"] = row["name"].strip()
                 row["text"] = row.get("text", "").strip()
+            if kind == "Category":
+                row["name"] = row["name"].strip()
             self.db[kind].append(row)
             if kind == "Product":  # real Kiwi adds this version itself
                 self.db["Version"].append({"id": self.n + 500, "product": row["id"], "value": "unspecified"})
@@ -993,7 +1019,7 @@ def test_hosted_server_lists_case_management_with_old_tools():
     assert names == {"check_connection", "import_from_zebrunner", "backfill_from_zebrunner", "get_file_format", "import_cases",
                      "import_csv_text", "get_import_status", "search_test_case", "create_test_case",
                      "create_test_case_csv", "get_create_format", "get_test_case", "update_test_case",
-                     "delete_test_case", "import_test_run_from_zebrunner"}
+                     "delete_test_case", "import_test_run_from_zebrunner", "backup_coverage"}
 
 
 # ---------------------------------------------------------- creation from tables

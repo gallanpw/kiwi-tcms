@@ -22,12 +22,14 @@ def _purge():
         del _jobs[job_id]
 
 
-def start(owner, report, work, *, formatter=None):
+def start(owner, report, work, *, formatter=None, requires_login=False):
     """Run work() in a thread. ``report`` is the live progress dict that work() fills."""
     job_id = secrets.token_hex(4)
     job = {"id": job_id, "owner": owner, "state": "running", "report": report, "error": None, "finished": None}
     if formatter is not None:
         job["formatter"] = formatter
+    if requires_login:
+        job["requires_login"] = True
 
     def run():
         try:
