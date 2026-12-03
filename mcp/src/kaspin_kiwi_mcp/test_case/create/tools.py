@@ -10,7 +10,7 @@ async def _create_pivot(ctx, pivot, dry_run):
     product = pivot["product"]
     creds = config.creds_from_context(ctx)
     kiwi = await _login(creds)
-    found = await _thread(kiwi.first, "Product.filter", {"name": product})
+    found = await _thread(kiwi.first, "Product.filter", {"name": product.strip()})
     if not found:
         raise ValueError(
             f"Product '{product}' does not exist in Kiwi; create_test_case never creates products. Check the spelling."

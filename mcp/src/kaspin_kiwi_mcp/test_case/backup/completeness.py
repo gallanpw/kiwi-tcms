@@ -254,7 +254,7 @@ class Backup:
         self._text(kiwi, case, current, paths, planned)
 
     def backfill(self, kiwi, pivot, report):
-        product = kiwi.first("Product.filter", {"name": pivot["product"]})
+        product = kiwi.first("Product.filter", {"name": pivot["product"].strip()})
         product_id = product["id"] if product else None
         for suite in pivot["suites"]:
             self._backfill_plan(kiwi, product_id, suite)
