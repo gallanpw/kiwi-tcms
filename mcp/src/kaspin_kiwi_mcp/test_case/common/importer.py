@@ -73,7 +73,9 @@ def import_pivot(kiwi, pivot, dry_run=True, report=None, *, create_product=True,
     status = {n: lookup("TestCaseStatus.filter", {"name": n}, "Status") for n in ("CONFIRMED", "PROPOSED")}
     priority = {p: lookup("Priority.filter", {"value": v}, "Priority") for p, v in PRIORITY.items()}
 
-    product = kiwi.first("Product.filter", {"name": pivot["product"]})
+    # Kiwi's Django CharField uses str.strip() before saving form values.
+    product_name = pivot["product"].strip()
+    product = kiwi.first("Product.filter", {"name": product_name})
     report["product_new"] = product is None  # a typo in the name would silently create a product
     if not product and not create_product:
         raise RuntimeError(
@@ -83,7 +85,7 @@ def import_pivot(kiwi, pivot, dry_run=True, report=None, *, create_product=True,
         classification = kiwi.first("Classification.filter", {"name": CLASSIFICATION}) or kiwi.call(
             "Classification.create", {"name": CLASSIFICATION}
         )
-        product = kiwi.call("Product.create", {"name": pivot["product"], "classification": classification["id"]})
+        product = kiwi.call("Product.create", {"name": product_name, "classification": classification["id"]})
     # Kiwi itself adds an "unspecified" version to every new product, so look before creating.
     version = kiwi.first("Version.filter", {"product": product["id"], "value": VERSION}) if product else None
     if product and not version and not dry_run:
@@ -91,15 +93,17 @@ def import_pivot(kiwi, pivot, dry_run=True, report=None, *, create_product=True,
     product_id = product["id"] if product else None
 
     plans, categories = {}, {}
+    suite_names = {suite["id"]: suite["title"].strip() for suite in pivot["suites"]}
     for suite in pivot["suites"]:  # parents come before children
         with backup.write_lock(product_id, "plan", suite["id"]) if backup else nullcontext():
+            name = suite_names[suite["id"]]
             parent_id = plans.get(suite["parent"])
             # parent plan not created yet (dry run) -> this plan cannot exist either
             parent_missing = suite["parent"] is not None and parent_id is None
             plan = None
             if product_id and not parent_missing:
                 # same title under different parents must stay separate plans
-                plan = kiwi.first("TestPlan.filter", {"name": suite["title"], "product": product_id, "parent": parent_id})
+                plan = kiwi.first("TestPlan.filter", {"name": name, "product": product_id, "parent": parent_id})
             if not plan:
                 report["plans_new"] += 1
                 marker = f"Imported from Zebrunner suite {suite['id']}"
@@ -109,7 +113,7 @@ def import_pivot(kiwi, pivot, dry_run=True, report=None, *, create_product=True,
                     if plan_text is not None:
                         text = plan_text.format(title=suite["title"])
                     values = {
-                        "name": suite["title"], "product": product_id, "product_version": version["id"],
+                        "name": name, "product": product_id, "product_version": version["id"],
                         "type": plan_type, "text": text,
                     }  # fmt: skip
                     if suite["parent"] is not None:
@@ -118,11 +122,11 @@ def import_pivot(kiwi, pivot, dry_run=True, report=None, *, create_product=True,
                     if description:
                         backup.written["suite descriptions"].append(suite["title"])
             plans[suite["id"]] = plan["id"] if plan else None
-    titles = {s["id"]: s["title"] for s in pivot["suites"]}
 
     for case in pivot["cases"]:
         report["processed"] += 1
         with backup.write_lock(product_id, "case", case["key"]) if backup else nullcontext():
+            summary = case["title"].strip()
             existing = None
             if product_id:
                 if case["key"]:
@@ -131,7 +135,7 @@ def import_pivot(kiwi, pivot, dry_run=True, report=None, *, create_product=True,
                     plan_id = plans.get(case["suite"])
                     if plan_id is not None:
                         existing = kiwi.first(
-                            "TestCase.filter", {"plan": plan_id, "summary__iexact": case["title"]}
+                            "TestCase.filter", {"plan": plan_id, "summary__iexact": summary}
                         )
             label = case["key"] or case["title"]
             if existing:
@@ -143,7 +147,7 @@ def import_pivot(kiwi, pivot, dry_run=True, report=None, *, create_product=True,
                 if backup:
                     backup.complete_case(kiwi, case)
                 continue
-            name = titles[case["suite"]]
+            name = suite_names[case["suite"]]
             if name not in categories:
                 category = kiwi.first("Category.filter", {"product": product_id, "name": name}) or kiwi.call(
                     "Category.create", {"product": product_id, "name": name}
@@ -152,7 +156,7 @@ def import_pivot(kiwi, pivot, dry_run=True, report=None, *, create_product=True,
             created = kiwi.call(
                 "TestCase.create",
                 {
-                    "summary": case["title"], "product": product_id, "category": categories[name],
+                    "summary": summary, "product": product_id, "category": categories[name],
                     "priority": priority.get(case["priority"], priority["Not set"]),
                     "case_status": status["PROPOSED" if case.get("draft") else "CONFIRMED"],
                     "text": case_text(case, parameters=parameters), "is_automated": False,

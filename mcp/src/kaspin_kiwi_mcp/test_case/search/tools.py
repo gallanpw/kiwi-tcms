@@ -13,14 +13,17 @@ async def search_test_case(ctx: Context, product: str, query: str = "", category
     if not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
     kiwi = await _login(config.creds_from_context(ctx))
-    found = await _thread(kiwi.first, "Product.filter", {"name": product})
+    found = await _thread(kiwi.first, "Product.filter", {"name": product.strip()})
     if not found:
         raise ValueError(f"Product '{product}' does not exist in Kiwi.")
     filters = {"category__product": found["id"]}
-    for field, value in (("summary__icontains", query), ("category__name", category),
-                         ("tag__name", key), ("case_status__name", status)):
+    for field, value in (("summary__icontains", query), ("tag__name", key)):
         if value:
             filters[field] = value
+    if category:
+        filters["category__name"] = category.strip()
+    if status:
+        filters["case_status__name"] = status.strip()
     cases = await _thread(kiwi.call, "TestCase.filter", filters)
     lines = [f"Found {len(cases)} case(s) in {product}"]
     if len(cases) > limit:

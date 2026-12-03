@@ -26,7 +26,7 @@ async def _find_case(ctx, product, case_id, *, include_product=False):
     kiwi = await _login(config.creds_from_context(ctx))
     # Removal needs a single, unambiguous product ID to put in its delete query.
     first = partial(_single_match, kiwi) if include_product else kiwi.first
-    found = await _thread(first, "Product.filter", {"name": product})
+    found = await _thread(first, "Product.filter", {"name": product.strip()})
     if not found:
         raise ValueError(f"Product '{product}' does not exist in Kiwi.")
     if include_product and not isinstance(found.get("name"), str):
