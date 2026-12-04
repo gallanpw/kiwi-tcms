@@ -193,8 +193,18 @@ def all_projects(rows):
         project: [project, *_summary(result.total, result.runs)]
         for project, result in rows if isinstance(result, ProjectSummary)
     }
-    widths = _widths(summaries.values()) or [0, 0, 0, 0]
-    widths[0] = max((len(project) for project, _ in rows), default=0)
+    total_row = []
+    if summaries:
+        total = Counts()
+        runs = []
+        for _, result in rows:
+            if isinstance(result, ProjectSummary):
+                total.add(result.total)
+                runs.append(result.runs)
+        label = "TOTAL" if len(runs) == len(rows) else f"TOTAL ({len(runs)} dari {len(rows)} project)"
+        total_row = [label, *_summary(total, tuple(map(sum, zip(*runs))))]
+    widths = _widths([*summaries.values(), total_row]) if total_row else [0, 0, 0, 0]
+    widths[0] = max(widths[0], max((len(project) for project, _ in rows), default=0))
     lines, notes = [], []
     for project, result in rows:
         if isinstance(result, str):
@@ -206,6 +216,8 @@ def all_projects(rows):
         lines.append(line)
         if result.outside_tree:
             notes.append(outside_note(result.outside_tree, project))
+    if total_row:
+        lines.append(_columns(total_row, widths))
     return "\n".join(lines + notes) if lines else "Tidak ada project Zebrunner."
 
 

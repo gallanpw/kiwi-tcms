@@ -3,9 +3,10 @@ import json
 import re
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from copy import deepcopy
-from threading import Event
+from threading import Event, Lock, get_ident
 from types import SimpleNamespace
 
 import httpx
@@ -16,6 +17,7 @@ from kaspin_kiwi_mcp import server
 from kaspin_kiwi_mcp.core import config, jobs, zebrunner
 from kaspin_kiwi_mcp.core.kiwi import KiwiClient
 from kaspin_kiwi_mcp.coverage import report, source, tools
+from kaspin_kiwi_mcp.test_case.backup import tools as backup_tools
 from kaspin_kiwi_mcp.test_case.backup.tools import get_import_status
 from kaspin_kiwi_mcp.test_case.backup.zebrunner import build_tree, to_pivot_case
 from kaspin_kiwi_mcp.test_case.common.importer import import_pivot
@@ -198,6 +200,7 @@ def test_registration():
     tool = server.mcp._tool_manager.get_tool("backup_coverage")
     assert set(tool.parameters["properties"]) == {"project", "suite", "show_all", "refresh"}
     assert "Read-only" in tool.description and "without re-summarising" in tool.description
+    assert "up to 2 hours old unless refresh=true" in tool.description
     assert "backup_coverage" in server.mcp.instructions
 
 
@@ -209,18 +212,173 @@ def test_all_projects_bulk_reads_and_redaction(populated):
     before = deepcopy(kiwi.db)
     text = _invoke()
     lines = text.splitlines()
-    assert lines[:3] == [
-        "KPAPI    case 0/1 (0%)    suite 0/1 (0%)    run 0/0 (-)  (product belum ada di Kiwi)",
-        "KPFAIL   gagal: Zebrunner list_test_suites: Forbidden [redacted] / [redacted]",
-        "KPWEB    case 4/7 (57%)   suite 4/8 (50%)   run 2/6 (33%), 1 terpotong",
+    assert lines[:4] == [
+        "KPAPI".ljust(27) + "case 0/1 (0%)    suite 0/1 (0%)    run 0/0 (-)  (product belum ada di Kiwi)",
+        "KPFAIL".ljust(27) + "gagal: Zebrunner list_test_suites: Forbidden [redacted] / [redacted]",
+        "KPWEB".ljust(27) + "case 4/7 (57%)   suite 4/8 (50%)   run 2/6 (33%), 1 terpotong",
+        "TOTAL (2 dari 3 project)   case 4/8 (50%)   suite 4/9 (44%)   run 2/6 (33%), 1 terpotong",
     ]
-    assert lines[3:] == ["KPWEB: 1 case di luar pohon suite tidak dihitung.", FOOTER]
+    assert lines[4:] == ["KPWEB: 1 case di luar pohon suite tidak dihitung.", FOOTER]
     assert Counter(method for method, _ in kiwi.reads) == {
         "Product.filter": 2, "TestPlan.filter": 1, "Tag.filter": 1, "TestRun.filter": 1,
     }
     assert kiwi.db == before and kiwi.writes == []
     assert zeb.crawls("list_test_cases") == 1
     assert any(args.get("pageToken") for *_, args in zeb.calls)
+
+
+def test_total_percentages_and_alignment():
+    rows = [
+        ("A", report.ProjectSummary(report.Counts(backed=1, cases=101), (0, 0, 0), False, 0)),
+        ("B", report.ProjectSummary(report.Counts(cases=30), (0, 0, 0), False, 0)),
+    ]
+    lines = report.all_projects(rows).splitlines()
+    assert lines[-1] == "TOTAL   case 1/131 (<1%)   suite 0/0 (-)   run 0/0 (-)"
+    for line in lines[:2]:
+        for metric in ("case", "suite", "run"):
+            assert line.index(metric) == lines[-1].index(metric)
+    assert report.all_projects([("A", "unavailable")]) == "A   gagal: unavailable"
+    assert report.all_projects([]) == "Tidak ada project Zebrunner."
+
+
+@pytest.mark.parametrize("report_count", [1, 2])
+def test_parallel_crawls_keep_global_limit_and_report_order(coverage, monkeypatch, report_count):
+    _, zeb = coverage
+    zeb.projects = [f"P{i}" for i in reversed(range(8))]
+    fetch, get_snapshot = source._fetch, source.get_snapshot
+    list_projects = source.list_projects
+    ready, release, second_ready, over_limit = Event(), Event(), Event(), Event()
+    second_catalog_ready, start_second_crawls = Event(), Event()
+    first_project_can_finish = {f"token-{i}": Event() for i in range(report_count)}
+    lock = Lock()
+    active = second_attempts = 0
+
+    def tracked_list(base, username, token):
+        projects = list_projects(base, username, token)
+        if token == "token-1":
+            second_catalog_ready.set()
+            assert start_second_crawls.wait(3)
+        return projects
+
+    def tracked_get(base, username, token, project, **kwargs):
+        nonlocal second_attempts
+        if token == "token-1":
+            with lock:
+                second_attempts += 1
+                if second_attempts == 4:
+                    second_ready.set()
+        return get_snapshot(base, username, token, project, **kwargs)
+
+    async def tracked_fetch(base, username, token, project, *args):
+        nonlocal active
+        with lock:
+            active += 1
+            if active == 4:
+                ready.set()
+            if active > 4:
+                over_limit.set()
+        try:
+            assert await asyncio.to_thread(release.wait, 3)
+            if project == "P0":
+                assert await asyncio.to_thread(first_project_can_finish[token].wait, 3)
+            snapshot = await fetch(base, username, token, project, *args)
+            if project == "P1":
+                first_project_can_finish[token].set()
+            return snapshot
+        finally:
+            with lock:
+                active -= 1
+
+    def run(token):
+        report_thread = get_ident()
+        queries = []
+
+        class ThreadCheckedKiwi:
+            def first(self, method, query):
+                assert get_ident() == report_thread
+                queries.append(query["name"])
+
+        text = tools._report(ThreadCheckedKiwi(), BASE, "user", token, "", "", False, False, {}, str)
+        assert queries == sorted(zeb.projects)
+        return text
+
+    monkeypatch.setattr(source, "list_projects", tracked_list)
+    monkeypatch.setattr(source, "get_snapshot", tracked_get)
+    monkeypatch.setattr(source, "_fetch", tracked_fetch)
+    with ThreadPoolExecutor(max_workers=report_count) as executor:
+        results = []
+        try:
+            if report_count == 2:
+                results.append(executor.submit(run, "token-1"))
+                assert second_catalog_ready.wait(3)
+            results.append(executor.submit(run, "token-0"))
+            assert ready.wait(3)
+            if report_count == 2:
+                start_second_crawls.set()
+                assert second_ready.wait(3)
+            assert not over_limit.wait(0.1)
+        finally:
+            start_second_crawls.set()
+            release.set()
+        for result in results:
+            assert [line.split()[0] for line in result.result(5).splitlines()[:-1]] == [*sorted(zeb.projects), "TOTAL"]
+    assert not over_limit.is_set()
+
+
+def _http_failure(status):
+    response = httpx.Response(status, request=httpx.Request("POST", BASE))
+    return httpx.HTTPStatusError("HTTP failure", request=response.request, response=response)
+
+
+@pytest.mark.parametrize(("error", "expected"), [
+    (_http_failure(401), False), (_http_failure(403), False), (_http_failure(429), True),
+    (_http_failure(500), True), (_http_failure(599), True),
+    (TimeoutError(), True), (httpx.ReadTimeout(""), True), (httpx.ConnectError(""), True),
+    (zebrunner.ZebrunnerError("503 Service Unavailable"), True),
+    (zebrunner.ZebrunnerError("Forbidden: upstream 503"), False),
+    (zebrunner.ZebrunnerError("Timed out"), True), (ValueError("invalid data"), False),
+])
+def test_transient_errors(error, expected):
+    assert source.is_transient(error) is expected
+    assert source.is_transient(SimpleNamespace(exceptions=[error])) is expected
+
+
+def test_transient_projects_retry_once_after_parallel_phase(coverage, monkeypatch):
+    _, zeb = coverage
+    zeb.projects = ["P5", "P1", "P4", "P2", "P3"]
+    fetch = source._fetch
+    attempts = Counter()
+    initial_finished = set()
+    retries = []
+    lock = Lock()
+    errors = {"P1": _http_failure(429), "P2": _http_failure(503), "P3": _http_failure(401),
+              "P4": _http_failure(403)}
+
+    async def tracked_fetch(base, username, token, project, *args):
+        with lock:
+            attempts[project] += 1
+            attempt = attempts[project]
+        if attempt == 2:
+            assert initial_finished == set(zeb.projects)
+            retries.append((project, "start"))
+        try:
+            if project in errors and (project != "P1" or attempt == 1):
+                raise errors[project]
+            return await fetch(base, username, token, project, *args)
+        finally:
+            with lock:
+                if attempt == 1:
+                    initial_finished.add(project)
+                else:
+                    retries.append((project, "end"))
+
+    monkeypatch.setattr(source, "_fetch", tracked_fetch)
+    lines = _invoke().splitlines()
+    assert [line.split()[0] for line in lines] == ["P1", "P2", "P3", "P4", "P5", "TOTAL", "Data"]
+    assert [line.split()[0] for line in lines if "gagal:" in line] == ["P2", "P3", "P4"]
+    assert lines[-2].startswith("TOTAL (2 dari 5 project)   case 0/0 (-)   suite 0/0 (-)   run 0/0 (-)")
+    assert attempts == {"P1": 2, "P2": 2, "P3": 1, "P4": 1, "P5": 1}
+    assert retries == [("P1", "start"), ("P1", "end"), ("P2", "start"), ("P2", "end")]
 
 
 def test_project_and_suite_views(populated):
@@ -338,12 +496,37 @@ def test_cache_ttl_refresh_credentials_and_fresh_kiwi(coverage, monkeypatch):
     assert zeb.crawls("list_test_cases") == 3
     assert _invoke(project=PROJECT, refresh=True).endswith(FOOTER)
     assert zeb.crawls("list_test_cases") == 4
-    clock[0] += 600
+    clock[0] += 7195
+    assert "diambil 1 jam 59 menit lalu." in _invoke(project=PROJECT)
+    assert zeb.crawls("list_test_cases") == 4
+    clock[0] += 5
     assert _invoke(project=PROJECT).endswith(FOOTER)
     assert zeb.crawls("list_test_cases") == 5
     with pytest.raises(RuntimeError, match=r"Invalid password \[redacted\]"):
         _invoke(_ctx(password="wrong & pass"), project=PROJECT)
     assert zeb.crawls("list_test_cases") == 5
+
+
+def test_cache_capacity_and_lru(coverage):
+    def get(project):
+        return source.get_snapshot(BASE, "user", TOKEN, project, include_runs=False, refresh=False)
+
+    assert source.CACHE_SIZE == 80
+    first, second = get("P0"), get("P1")
+    for i in range(2, 80):
+        get(f"P{i}")
+    assert get("P0") is first
+    get("P80")
+    assert len(source._cache) == 80
+    assert get("P0") is first
+    assert get("P1") is not second
+
+
+@pytest.mark.parametrize(("seconds", "age"), [(0, "baru saja"), (61, "1 menit lalu"),
+                                             (3600, "1 jam lalu"), (7380, "2 jam 3 menit lalu")])
+def test_footer_age(monkeypatch, seconds, age):
+    monkeypatch.setattr(tools, "time", SimpleNamespace(monotonic=lambda: seconds))
+    assert tools._footer(0) == FOOTER.replace("baru saja", age)
 
 
 def test_all_projects_shows_oldest_snapshot_age(coverage, monkeypatch):
@@ -365,6 +548,7 @@ def test_jobs_single_flight_progress_privacy_and_failure(coverage, monkeypatch):
     started, release = Event(), Event()
     zeb.block = ("list_test_suites", PROJECT, started, release)
     monkeypatch.setattr(tools, "WAIT_SECONDS", 0.1)
+    monkeypatch.setattr(backup_tools, "COVERAGE_WAIT_SECONDS", 0.1)
 
     async def terminal_status(job_id):
         while (status := await get_import_status(_ctx(), job_id)).startswith("running"):
@@ -376,7 +560,9 @@ def test_jobs_single_flight_progress_privacy_and_failure(coverage, monkeypatch):
         assert await asyncio.to_thread(started.wait, 1)
         second = await tools.backup_coverage(_ctx(), project=PROJECT, refresh=True)
         first_id, second_id = [re.search(r"job (\w+)", text)[1] for text in (first, second)]
-        assert (await get_import_status(_ctx(), first_id)).startswith("running\nmemproses KPWEB (2/2)")
+        before = time.monotonic()
+        assert (await get_import_status(_ctx(), first_id)) == "running\nmengambil data Zebrunner (1/2 project)"
+        assert time.monotonic() - before >= 0.1
         with pytest.raises(jobs.JobError):
             await get_import_status(_ctx(owner="other"), first_id)
         with pytest.raises(RuntimeError, match=r"Invalid password \[redacted\]"):
@@ -402,6 +588,34 @@ def test_jobs_single_flight_progress_privacy_and_failure(coverage, monkeypatch):
     finally:
         release.set()
     assert kiwi.writes == []
+
+
+def test_status_waits_until_coverage_finishes_and_returns_import_progress(coverage, monkeypatch):
+    assert backup_tools.COVERAGE_WAIT_SECONDS == 20
+    monkeypatch.setattr(backup_tools, "COVERAGE_WAIT_SECONDS", 3)
+    release = Event()
+    progress = {"text": "coverage in progress"}
+
+    def finish_coverage():
+        assert release.wait(3)
+        progress["text"] = "coverage result"
+
+    coverage_id = jobs.start("qa", progress, finish_coverage, formatter=lambda r: r["text"],
+                             requires_login=True, waitable=True)
+    import_id = jobs.start("qa", {}, lambda: release.wait(3), formatter=lambda _: "import progress")
+
+    async def exercise():
+        status = asyncio.create_task(get_import_status(_ctx(), coverage_id))
+        await asyncio.sleep(0.02)
+        assert not status.done()
+        assert await asyncio.wait_for(get_import_status(_ctx(), import_id), 1) == "running\nimport progress"
+        release.set()
+        assert await asyncio.wait_for(status, 1) == "done\ncoverage result"
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
 
 
 def test_validation(coverage, monkeypatch):

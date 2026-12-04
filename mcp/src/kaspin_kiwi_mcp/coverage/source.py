@@ -2,19 +2,50 @@
 import asyncio
 import hashlib
 import json
+import re
 import time
 from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import Future
 from dataclasses import dataclass, replace
-from threading import Lock
+from threading import BoundedSemaphore, Lock
+
+import httpx
+from mcp.shared.exceptions import McpError
 
 from ..core import zebrunner
 
-CACHE_TTL = 600
-CACHE_SIZE = 16
+CACHE_TTL = 2 * 60 * 60
+CACHE_SIZE = 80
+MAX_CRAWLS = 4
 _cache = OrderedDict()
 _pending = {}
 _lock = Lock()
+_crawl_slots = BoundedSemaphore(MAX_CRAWLS)
+
+_AUTH_ERROR = re.compile(r"\b(?:401|403|unauthorized|forbidden|permission denied|access denied|"
+                         r"authentication failed)\b", re.IGNORECASE)
+_TRANSIENT_ERROR = re.compile(r"\b(?:429|5[0-9]{2}|too many requests|timeout|timed out|"
+                              r"connection (?:error|refused|reset|closed|failed|aborted)|"
+                              r"failed to connect|server disconnected)\b", re.IGNORECASE)
+
+
+def is_transient(exc):
+    # AnyIO can wrap the HTTP failure in nested exception groups.
+    if failures := getattr(exc, "exceptions", None):
+        return all(is_transient(failure) for failure in failures)
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return status == 429 or 500 <= status < 600
+    if isinstance(exc, (zebrunner.ZebrunnerError, McpError)):
+        message = str(exc)
+        if _AUTH_ERROR.search(message):
+            return False
+        if isinstance(exc, McpError) and 400 <= exc.error.code < 600:
+            status = exc.error.code
+            return status in (408, 429) or 500 <= status < 600
+        return bool(_TRANSIENT_ERROR.search(message))
+    return isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError, httpx.TimeoutException,
+                            httpx.NetworkError, httpx.RemoteProtocolError))
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,7 +65,12 @@ class Snapshot:
     run_ids: frozenset[int] | None = None
 
 
-async def list_projects(base, username, token):
+def list_projects(base, username, token):
+    with _crawl_slots:
+        return asyncio.run(_list_projects(base, username, token))
+
+
+async def _list_projects(base, username, token):
     async with zebrunner.open_session(base, username, token) as session:
         response = await session.call("list_projects")
         if isinstance(response, dict):
@@ -113,7 +149,9 @@ def get_snapshot(base, username, token, project, *, include_runs, refresh, inclu
         pending.result()
 
     try:
-        snapshot = asyncio.run(_fetch(base, username, token, project, include_cases, include_runs, snapshot))
+        # Only the pending future's owner takes a slot. Readers waiting on it hold none.
+        with _crawl_slots:
+            snapshot = asyncio.run(_fetch(base, username, token, project, include_cases, include_runs, snapshot))
     except BaseException as exc:
         with _lock:
             pending.set_exception(exc)

@@ -16,6 +16,7 @@ from ..common.importer import format_report, import_pivot, new_report
 BACKGROUND_FROM = 30  # more cases than this -> run as a background job
 MAX_INLINE_CASES = 100  # import_cases / import_csv_text; bigger files are sent in batches
 MAX_CASES = 1000
+COVERAGE_WAIT_SECONDS = 20
 
 UPLOAD_ENABLED = os.environ.get("MCP_ENABLE_UPLOAD", "").strip().lower() in ("1", "true", "yes")
 
@@ -154,7 +155,7 @@ async def import_csv_text(ctx: Context, csv_text: str, product: str, dry_run: bo
 
 
 async def get_import_status(ctx: Context, job_id: str) -> str:
-    """Progress and result of a background import job."""
+    """Progress and result of a background import or backup coverage job."""
     creds = config.creds_from_context(ctx)
     owner, password = creds.kiwi
     job = jobs.get(job_id, owner)
@@ -164,7 +165,11 @@ async def get_import_status(ctx: Context, job_id: str) -> str:
             await _thread(kiwi.http.close)
         except Exception as exc:
             raise RuntimeError(_redact_secrets(str(exc), password, creds.values.get("zebrunner_token"))) from None
-    state = job["state"]
+    if "completion" in job:
+        await jobs.wait(job, COVERAGE_WAIT_SECONDS)
+        state = "running" if job["finished"] is None else job["state"]
+    else:
+        state = job["state"]
     text = job.get("formatter", format_report)(job["report"])
     if state == "failed":
         return f"FAILED: {job['error']}\n{text}"
