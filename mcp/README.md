@@ -78,10 +78,13 @@ Administrator perlu membuat status `KNOWN ISSUE` dan `INVALID` jika belum ada. S
 ```text
 KPAPI   case 0/12 (0%)         suite 0/3 (0%)       run 0/0 (-)
 KPWEB   case 1425/5000 (28%)   suite 165/301 (54%)   run 3/40 (7%), 1 terpotong
+TOTAL   case 1425/5012 (28%)   suite 165/304 (54%)   run 3/40 (7%), 1 terpotong
 Data Zebrunner: diambil baru saja. refresh=true untuk ambil ulang. Data Kiwi dibaca langsung.
 ```
 
-Suite lengkap jika semua case aktif dan plan di seluruh cabangnya sudah ada di Kiwi. Total run tersedia di tingkat project. Gunakan `show_all=true` untuk menampilkan suite lengkap dan `refresh=true` untuk mengambil ulang data Zebrunner sebelum cache 10 menit kedaluwarsa. Jika tool memberi ID job, ambil laporan dengan `get_import_status`.
+Suite lengkap jika semua case aktif dan plan di seluruh cabangnya sudah ada di Kiwi. Baris `TOTAL` menjumlahkan project yang berhasil dilaporkan. Jika ada project yang gagal, label `TOTAL` menunjukkan jumlah project yang berhasil.
+
+Gunakan `show_all=true` untuk menampilkan suite lengkap dan `refresh=true` untuk mengambil ulang data Zebrunner sebelum cache 2 jam kedaluwarsa. Jika tool memberi ID job, `get_import_status` menunggu hingga 20 detik untuk laporan coverage dan langsung memberi hasil saat siap.
 
 ## Pasang di AI
 

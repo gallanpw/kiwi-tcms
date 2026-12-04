@@ -2,6 +2,7 @@
 import asyncio
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from urllib.parse import parse_qs, urlsplit
 
@@ -46,8 +47,11 @@ def _target(project, suite):
 
 
 def _footer(fetched_at):
-    minutes = int((time.monotonic() - fetched_at) // 60)
-    age = f"{minutes} menit lalu" if minutes else "baru saja"
+    hours, minutes = divmod(int((time.monotonic() - fetched_at) // 60), 60)
+    parts = [f"{hours} jam"] if hours else []
+    if minutes:
+        parts.append(f"{minutes} menit")
+    age = " ".join(parts) + " lalu" if parts else "baru saja"
     return f"Data Zebrunner: diambil {age}. refresh=true untuk ambil ulang. Data Kiwi dibaca langsung."
 
 
@@ -72,8 +76,31 @@ def _find_project(base, username, token, projects, suite, refresh, progress, red
     raise ValueError(f"Suite {suite} tidak ditemukan di project Zebrunner.")
 
 
+def _fetch_projects(base, username, token, projects, refresh, progress, redact):
+    def fetch(key):
+        try:
+            return source.get_snapshot(base, username, token, key, include_runs=True, refresh=refresh)
+        except Exception as exc:
+            return exc
+
+    results = {}
+    progress["text"] = f"mengambil data Zebrunner (0/{len(projects)} project)"
+    with ThreadPoolExecutor(max_workers=source.MAX_CRAWLS) as pool:
+        pending = {pool.submit(fetch, key): key for key in projects}
+        for future in as_completed(pending):
+            results[pending[future]] = future.result()
+            progress["text"] = f"mengambil data Zebrunner ({len(results)}/{len(projects)} project)"
+
+    for key in projects:
+        result = results[key]
+        if isinstance(result, Exception) and source.is_transient(result):
+            progress["text"] = redact(f"mengambil ulang data Zebrunner untuk {key}")
+            results[key] = fetch(key)
+    return results
+
+
 def _report(kiwi, base, username, token, project, suite, show_all, refresh, progress, redact):
-    projects = asyncio.run(source.list_projects(base, username, token))
+    projects = source.list_projects(base, username, token)
     catalog_time = time.monotonic()
     if project and project not in projects:
         folded = project.casefold()
@@ -87,10 +114,16 @@ def _report(kiwi, base, username, token, project, suite, show_all, refresh, prog
 
     rows, timestamps = [], []
     selected = [project] if project else projects
+    snapshots = {} if project else _fetch_projects(base, username, token, projects, refresh, progress, redact)
     for index, key in enumerate(selected, 1):
         progress["text"] = redact(f"memproses {key} ({index}/{len(selected)})")
         try:
-            snapshot = source.get_snapshot(base, username, token, key, include_runs=not suite, refresh=refresh)
+            if project:
+                snapshot = source.get_snapshot(base, username, token, key, include_runs=not suite, refresh=refresh)
+            else:
+                snapshot = snapshots.pop(key)
+                if isinstance(snapshot, Exception):
+                    raise snapshot
             target = report.select_suite(key, snapshot.suites, suite) if suite else None
             if isinstance(target, str):
                 return target
@@ -113,6 +146,7 @@ async def backup_coverage(
     or "backup progress". Omit arguments for all projects. Set project to a Zebrunner key
     for root suites and run totals. Set suite to an ID, a name with project, or a Zebrunner
     suite URL. show_all includes complete suites. refresh fetches fresh Zebrunner data.
+    Zebrunner data may be up to 2 hours old unless refresh=true.
     If a job ID is returned, poll get_import_status. Show the report exactly as returned in
     a code block, without re-summarising or recomputing it.
     """
@@ -144,17 +178,15 @@ async def backup_coverage(
             raise RuntimeError(redact(zebrunner._explain(exc))) from None
 
     try:
-        job_id = jobs.start(owner, progress, work, formatter=lambda r: r["text"], requires_login=True)
+        job_id = jobs.start(owner, progress, work, formatter=lambda r: r["text"], requires_login=True, waitable=True)
     except Exception:
         await _thread(kiwi.http.close)
         raise
     job = jobs.get(job_id, owner)
-    while job["finished"] is None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return redact(f"Laporan coverage sedang diproses sebagai job {job_id}. "
-                          f"Panggil get_import_status('{job_id}').")
-        await asyncio.sleep(min(0.05, remaining))
+    await jobs.wait(job, deadline - time.monotonic())
+    if job["finished"] is None:
+        return redact(f"Laporan coverage sedang diproses sebagai job {job_id}. "
+                      f"Panggil get_import_status('{job_id}').")
     if job["state"] == "failed":
         return f"FAILED: {job['error']}"
     return progress["text"]
