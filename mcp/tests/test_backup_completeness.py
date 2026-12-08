@@ -59,7 +59,7 @@ def source_case(**overrides):
             "qaseParameters": PARAMETERS, "qaseSeverity": "Normal", "qaseType": "Functional",
             "qaseIsManual": "No", "qaseLayer": "Not set", "qaseAuthor": "",
         },
-        "requirements": [{"key": "REQ-1"}], "deprecated": True, "automationState": "Automated",
+        "requirements": [{"source": "JIRA", "reference": "REQ-1"}], "deprecated": True, "automationState": "Automated",
         **overrides,
     }
 
@@ -97,20 +97,19 @@ def test_preview_and_import_with_shared_files_and_escaped_values():
     assert kiwi.writes == requests == []
     assert "references, 2 unique files, 10 total bytes, 4 uploads" in text
     assert "files to copy: 10 references" in text
-    assert "tags to add: 2 (DEMO-1)" in text
+    assert "tags to add: 5 (DEMO-1, DEMO-2)" in text
     assert "cases with parameters: 1 (DEMO-1)" in text
     assert "suite descriptions: 1 (Suite)" in text
-    assert "NOT COPIED: requirements: 2 cases" in text
-    assert "NOT COPIED: deprecated: 2 cases" in text
-    assert "NOT COPIED: automationState: 1 cases (DEMO-1)" in text
-    assert "NOT COPIED: custom field qaseType: 1 cases (DEMO-1)" in text
-    assert all(field not in text for field in ("qaseSeverity", "qaseIsManual", "qaseAuthor", "qaseLayer"))
+    assert "requirements to set: 2 (DEMO-1, DEMO-2)" in text
+    assert "notes to write: 1 (DEMO-1)" in text
+    assert "NOT COPIED" not in text
     assert "looks like a case key" in text and "over 255 characters" in text
 
     text, requests = run(kiwi, source)
     assert requests == [FIRST, SECOND, FIRST, SECOND]
     assert "files written: 4 (DEMO-1, DEMO-2)" in text
-    assert "tags written: 2 (DEMO-1)" in text
+    assert "tags written: 5 (DEMO-1, DEMO-2)" in text
+    assert "requirement written: 2 (DEMO-1, DEMO-2)" in text and "notes written: 1 (DEMO-1)" in text
     assert "parameters written: 1 (DEMO-1)" in text
     assert "suite descriptions written: 1 (Suite)" in text
     assert "inline links written: 6" in text
@@ -118,7 +117,11 @@ def test_preview_and_import_with_shared_files_and_escaped_values():
     assert plan["text"] == DESCRIPTION + "\n\nImported from Zebrunner suite 5"
     case = kiwi.call("TestCase.filter", {"tag__name": "DEMO-1"})[0]
     assert case["summary"] == f"Case {SPECIAL}"
-    assert {t["name"] for t in kiwi.call("Tag.filter", {"case": case["id"]})} == {"DEMO-1", "first", SPECIAL}
+    assert {t["name"] for t in kiwi.call("Tag.filter", {"case": case["id"]})} == {
+        "DEMO-1", "first", SPECIAL, "deprecated", "automation:Automated",
+    }
+    assert case["requirement"] == "JIRA REQ-1"
+    assert case["notes"] == "[Zebrunner]\nqaseType: Functional"
     assert case["text"].count(f"/uploads/step4-{FIRST}_stored.png") == 2
     assert f"/uploads/img-{SECOND}_stored.png" in case["text"]
     assert f"https://other.invalid/files/{FIRST}" in case["text"]
@@ -176,16 +179,17 @@ def test_backfill_resumes_partial_backup_and_preserves_case_fields():
 
     report, requests = run(kiwi, source, dry_run=True, backfill=True)
     assert kiwi.writes == before and requests == []
-    assert "tags to add: 1" in report and "cases with parameters: 1" in report
+    assert "tags to add: 3" in report and "cases with parameters: 1" in report
     assert "files to copy: 1 references, 1 unique files, 5 total bytes, 1 uploads" in report
     assert "inline links to rewrite: 2" in report
     assert f"upload {SECOND}" in report and f"add tag {SPECIAL!r}" in report
-    unchanged = {key: value for key, value in case.items() if key != "text"}
+    completed = ("text", "requirement", "notes")
+    unchanged = {key: value for key, value in case.items() if key not in completed}
     report, requests = run(kiwi, source, backfill=True)
     assert requests == [SECOND]
     assert case["text"].count(existing) == 2 and PARAMETERS in case["text"]
     assert "inline links written: 2" in report
-    assert unchanged == {key: value for key, value in case.items() if key != "text"}
+    assert unchanged == {key: value for key, value in case.items() if key not in completed}
     assert {method for method, _ in kiwi.writes[len(before):]} == {
         "TestCase.add_tag", "TestCase.add_attachment", "TestCase.update", "TestPlan.update",
     }
@@ -217,7 +221,7 @@ def test_backfill_skips_unsafe_targets_but_adds_missing_tags_and_files_to_edited
     assert "case text left as is (edited in Kiwi or source changed): 1 (DEMO-1)" in report
     assert "suite descriptions skipped (plan missing or edited)" in report
     assert edited["text"] == f"User edit {SPECIAL}" and kiwi.db["TestPlan"][0]["text"] == plan_text
-    assert requests == [FIRST, SECOND] and "tags written: 2 (DEMO-1)" in report
+    assert requests == [FIRST, SECOND] and "tags written: 4 (DEMO-1)" in report
 
 
 def test_backfill_records_permission_errors_and_retries_without_duplicate_uploads():
@@ -228,7 +232,7 @@ def test_backfill_records_permission_errors_and_retries_without_duplicate_upload
     kiwi.denied = {"TestCase.update", "TestPlan.update", "TestCase.add_tag"}
     report, requests = run(kiwi, source, backfill=True)
     assert requests == [FIRST, SECOND] and kiwi.db["TestCase"][0]["text"] == old_text
-    assert "files written: 2" in report and report.count("Permission denied") == 5
+    assert "files written: 2" in report and report.count("Permission denied") == 8
     kiwi.denied.clear()
     report, requests = run(kiwi, source, backfill=True)
     assert requests == [] and "inline links written: 3" in report and "parameters written: 1" in report
@@ -371,7 +375,7 @@ def test_import_preview_reports_requirements_requested_from_zebrunner(monkeypatc
     monkeypatch.setattr(tools, "_login", login)
     url = URL.partition("?")[0] + "?" + query
     report = asyncio.run(tools.import_from_zebrunner(_qa_context("qa"), url))
-    assert "NOT COPIED: requirements: 1 cases (DEMO-1)" in report
+    assert "requirements to set: 1 (DEMO-1)" in report
     assert kiwi.writes == []
 
 
@@ -546,6 +550,45 @@ def test_overlapping_writes_on_one_case_upload_and_update_once(monkeypatch, fres
         assert "files written: 2" in reports[0] and "Nothing to do." in reports[1]
         assert downloads == [("first", FIRST), ("first", SECOND)]
         assert len(kiwi.db["Attachment"]) == 2
-        assert sum(method == "TestCase.update" for method, _ in kiwi.writes) == 1
+        assert sum(method == "TestCase.update" for method, _ in kiwi.writes) == 2  # fields once, text once
 
     asyncio.run(scenario())
+
+
+def test_backfill_fills_fields_once_and_never_overwrites_them():
+    kiwi = FakeKiwi()
+    long = [{"source": "JIRA", "reference": f"TASK-{i:03d}-" + "x" * 20} for i in range(12)]
+    source = pivot(source_case(
+        description="", preConditions="", postConditions="", attachments=[], steps=[], requirements=long,
+        deprecated=False, automationState="Manual",
+        customField={"severity": "Medium", "qaseSeverity": "Major", "qaseId": "584", "qaseAuthor": SPECIAL,
+                     "multi": ["a", "b"], "empty": [], "qaseStatus": "Actual"},
+    ))
+    import_pivot(kiwi, source, False)  # an older backup: case and key tag only
+    before = deepcopy(kiwi.writes)
+
+    report, _ = run(kiwi, source, dry_run=True, backfill=True)
+    assert kiwi.writes == before
+    assert "DEMO-1: add tag 'severity:Medium', add tag 'severity:Major', set requirement, set notes" in report
+
+    run(kiwi, source, backfill=True)
+    case = kiwi.call("TestCase.filter", {"tag__name": "DEMO-1"})[0]
+    full = [f"JIRA {item['reference']}" for item in long]
+    assert len(case["requirement"]) <= 255 and ", ".join(full).startswith(case["requirement"])
+    assert case["requirement"].endswith("x")  # whole entries only
+    assert case["notes"] == (
+        "[Zebrunner]\nmulti: a, b;\n" + f"qaseAuthor: {SPECIAL};\nqaseId: 584;\n"
+        + "requirements: " + ", ".join(full)
+    )
+    assert {"severity:Medium", "severity:Major"} <= {
+        t["name"] for t in kiwi.call("Tag.filter", {"case": case["id"]})
+    }
+    before = deepcopy(kiwi.writes)
+    report, _ = run(kiwi, source, backfill=True)
+    assert kiwi.writes == before and "Nothing to do." in report
+
+    kiwi.call("TestCase.update", case["id"], {"notes": "written by QA"})
+    before = deepcopy(kiwi.writes)
+    report, _ = run(kiwi, source, backfill=True)
+    assert kiwi.writes == before
+    assert "notes left as is (already filled in Kiwi): 1 (DEMO-1)" in report

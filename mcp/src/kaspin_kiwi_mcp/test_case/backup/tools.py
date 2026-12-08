@@ -103,7 +103,7 @@ async def import_from_zebrunner(ctx: Context, url: str, dry_run: bool = True) ->
 
 
 async def backfill_from_zebrunner(ctx: Context, url: str, dry_run: bool = True) -> str:
-    """Complete existing Kiwi backups with images, tags, parameters and suite descriptions.
+    """Complete existing Kiwi backups with images, tags, parameters, requirements, notes and suite descriptions.
 
     url: a Zebrunner suite URL (?suiteId=N) or single case URL (?caseId=N).
     Changes only existing cases and plans. Edited text is preserved. Preview first, then
