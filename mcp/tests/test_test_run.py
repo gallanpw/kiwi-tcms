@@ -6,6 +6,7 @@ from threading import Event
 
 import httpx
 import pytest
+from mcp.types import ImageContent
 
 from kaspin_kiwi_mcp import server
 from kaspin_kiwi_mcp.core import config, zebrunner
@@ -13,12 +14,18 @@ from kaspin_kiwi_mcp.core.kiwi import KiwiError
 from kaspin_kiwi_mcp.test_case.backup import zebrunner as case_zebrunner
 from kaspin_kiwi_mcp.test_run.backup import tools
 from kaspin_kiwi_mcp.test_run.backup.importer import INCOMPLETE, MARKER, _start_date, import_run, new_report
-from kaspin_kiwi_mcp.test_run.backup.zebrunner import fetch_run, parse_url
+from kaspin_kiwi_mcp.test_run.backup.zebrunner import fetch_file_metadata, fetch_run, parse_url
 from test_offline import FakeKiwi
 
 SPECIAL = """ " ' & < > &amp; """
 CASE_KEY = "DEMO" + SPECIAL.rstrip()
 URL = "https://sample.zebrunner.com/projects/DEMO/test-runs/395"
+UUID1 = "1a211f75-a2ce-85d6-f5b3-b3c8476ec68d"
+UUID2 = "2a211f75-a2ce-85d6-f5b3-b3c8476ec68d"
+UUID3 = "3a211f75-a2ce-85d6-f5b3-b3c8476ec68d"
+OLD_DATE = "2024-03-01T12:15:37Z"
+PNG_METADATA = {"sizeInBytes": 3, "contentType": "image/png"}
+PNG = ImageContent(type="image", data="YWJj", mimeType="image/png")
 
 
 class FakeRunKiwi(FakeKiwi):
@@ -34,7 +41,7 @@ class FakeRunKiwi(FakeKiwi):
             TestCase=[{"id": 5, "tag": CASE_KEY, "category__product": 1, "case_status__name": "DISABLED",
                        "plans": [4], "latest_history": 92}],
             TestExecutionStatus=[{"id": 6, "name": "PASSED"}, {"id": 7, "name": "IDLE"}],
-            TestRun=[], RunProperty=[], ExecutionComment=[],
+            TestRun=[], RunProperty=[], ExecutionComment=[], ExecutionAttachment=[],
         )
         self.fail_after = None
 
@@ -62,7 +69,11 @@ class FakeRunKiwi(FakeKiwi):
         if method == "TestRun.properties":
             return [p for p in self.db["RunProperty"] if p["run"] == args[0]["run"]]
         if method == "TestExecution.get_comments":
+            self.reads.append((method, args[0]))
             return [c for c in self.db["ExecutionComment"] if c["execution"] == args[0]]
+        if method == "TestExecution.list_attachments":
+            self.reads.append((method, args[0]))
+            return [a for a in self.db["ExecutionAttachment"] if a["execution"] == args[0]]
         if method == "TestCase.filter" and "executions__run" in args[0]:
             case_ids = {e["case"] for e in self.db["TestExecution"] if e["run"] == args[0]["executions__run"]}
             return [c for c in self.db["TestCase"] if c["id"] in case_ids]
@@ -109,9 +120,25 @@ class FakeRunKiwi(FakeKiwi):
                 self.db["RunProperty"].append(result)
         elif method == "TestExecution.add_comment":
             self.writes.append((method, args))
-            execution, comment = args
-            result = {"execution": execution, "comment": comment}
+            execution, comment, *overrides = args
+            user_id, submit_date = overrides or [21, OLD_DATE]
+            self.n += 1
+            result = {"id": self.n, "execution": execution, "comment": comment,
+                      "user_id": user_id, "submit_date": submit_date}
             self.db["ExecutionComment"].append(result)
+        elif method == "TestExecution.remove_comment":
+            self.writes.append((method, args))
+            execution, comment_id = args
+            self.db["ExecutionComment"][:] = [
+                row for row in self.db["ExecutionComment"]
+                if row["execution"] != execution or (comment_id and row["id"] != comment_id)
+            ]
+            result = None
+        elif method == "TestExecution.add_attachment":
+            self.writes.append((method, args))
+            execution, name, _ = args
+            result = {"execution": execution, "url": f"https://kiwi.example.test/uploads/{execution}/{name}"}
+            self.db["ExecutionAttachment"].append(result)
         else:
             return super()._dispatch(method, *args)
         if self.fail_after == method:
@@ -647,3 +674,493 @@ def test_worker_start_failure_releases_reservation(monkeypatch, run_tool):
             asyncio.run(tools.import_test_run_from_zebrunner(None, URL, False))
         assert "synthetic-token" not in str(err.value)
     assert "imported" in asyncio.run(tools.import_test_run_from_zebrunner(None, URL, False))
+
+
+@pytest.fixture
+def run_images(monkeypatch):
+    metadata = {uuid: dict(PNG_METADATA) for uuid in (UUID1, UUID2, UUID3)}
+    downloads = []
+
+    async def list_files(base, user, token, uuids):
+        assert base == parse_url(URL).base
+        return {uuid: metadata[uuid] for uuid in uuids if uuid in metadata}
+
+    async def download(base, user, token, uuid):
+        downloads.append(uuid)
+        return PNG
+
+    monkeypatch.setattr(tools.zebrunner, "fetch_file_metadata", list_files)
+    monkeypatch.setattr(tools, "fetch_image", download)
+    return metadata, downloads
+
+
+def _backup_run(dry_run=False):
+    return asyncio.run(tools.import_test_run_from_zebrunner(None, URL, dry_run))
+
+
+def _image_details(uuid=UUID1):
+    return f"  Comment &amp; <ok>\r\n\r\n![screen](/files/{uuid})  "
+
+
+def _attachment_path(execution, uuid):
+    return f"/uploads/{execution}/img-{uuid}.png"
+
+
+def _old_backup(kiwi, source, items):
+    # Import with no file metadata so the stored result text retains the broken links.
+    url = parse_url(URL)
+    import_run(kiwi, url, source, items, False, new_report(url, source, items, False, "admin"))
+    kiwi.writes.clear()
+
+
+def test_new_run_copies_union_and_preserves_comment_text(run_tool, run_images):
+    kiwi, _, items = run_tool
+    _, downloads = run_images
+    base = parse_url(URL).base
+    absolute = f"{base.upper()}/files/{UUID1.upper()}?download=1#screen"
+    outside = f"https://outside.example.test/files/{UUID3}"
+    details = _image_details() + f"\n![same]({absolute}) and ![outside]({outside})\r\n"
+    items[0]["result"].update(details=details, attachments=[{"fileUuid": UUID1}, {"fileUuid": UUID2}] * 2)
+
+    preview = _backup_run(dry_run=True)
+    assert "Files to upload (2)" in preview and UUID3 not in preview
+    assert not kiwi.writes and not downloads
+    assert "Files uploaded (2)" in _backup_run()
+    execution, = kiwi.db["TestExecution"]
+    execution_id = execution["id"]
+    uploads = [args for method, args in kiwi.writes if method == "TestExecution.add_attachment"]
+    assert uploads == [(execution_id, f"img-{UUID1}.png", PNG.data), (execution_id, f"file-{UUID2}.png", PNG.data)]
+    assert downloads == [UUID1, UUID2]
+    assert [method for method, _ in kiwi.writes][-5:] == [
+        "TestExecution.create", "TestExecution.add_attachment", "TestExecution.add_attachment",
+        "TestExecution.add_comment", "TestRun.update",
+    ]
+    path = _attachment_path(execution_id, UUID1)
+    assert kiwi.db["ExecutionComment"][0]["comment"] == details.replace(f"/files/{UUID1}", path).replace(absolute, path)
+
+
+def test_repair_preserves_human_comments_and_other_run_data(run_tool, run_images):
+    kiwi, source, items = run_tool
+    metadata, downloads = run_images
+    metadata[UUID3] = {**PNG_METADATA, "contentType": "image/svg+xml"}
+    details = _image_details() + "\n" + _image_details(UUID3)
+    items[0]["result"]["details"] = details
+    _old_backup(kiwi, source, items)
+    old, = kiwi.db["ExecutionComment"]
+    execution = old["execution"]
+    human = kiwi.call("TestExecution.add_comment", execution, details + "\nEdited by hand")
+    wrong_image = kiwi.call("TestExecution.add_comment", execution, details.replace(f"/files/{UUID1}", _attachment_path(execution, UUID3)))
+    kiwi.writes.clear()
+    before = deepcopy(kiwi.db)
+
+    preview = _backup_run(dry_run=True)
+    assert "Files to upload (1)" in preview and CASE_KEY in preview
+    assert "old comment deleted after the new one is stored and confirmed" in preview
+    assert "Comments left as is (2)" in preview and f"{UUID3}: SVG is unsupported" in preview
+    assert "after the user agrees" in preview
+    assert before == kiwi.db and not downloads and not kiwi.writes
+
+    report = _backup_run()
+    assert "repaired" in report and "Stale comments deleted (1)" in report
+    assert downloads == [UUID1]
+    assert kiwi.writes[-2:] == [
+        ("TestExecution.add_comment", (execution, details.replace(f"/files/{UUID1}", _attachment_path(execution, UUID1)), 21, OLD_DATE)),
+        ("TestExecution.remove_comment", (execution, old["id"])),
+    ]
+    assert kiwi.db["ExecutionComment"][:2] == [human, wrong_image]
+    for table in ("TestRun", "TestExecution", "RunProperty"):
+        assert kiwi.db[table] == before[table]
+    kiwi.writes.clear()
+    assert "No further action needed." in _backup_run()
+    assert not kiwi.writes and downloads == [UUID1]
+
+
+def test_repair_preview_reports_finished_backup_after_repair(run_tool, run_images):
+    kiwi, source, items = run_tool
+    items[0]["result"]["details"] = _image_details()
+    _old_backup(kiwi, source, items)
+    assert "repaired" in _backup_run()
+    kiwi.writes.clear()
+
+    preview = _backup_run(dry_run=True)
+    assert preview.startswith("already in Kiwi |")
+    assert preview.endswith("No further action needed.")
+    assert not kiwi.writes
+
+
+def test_repair_preview_lists_non_actionable_results_without_asking_to_write(run_tool, run_images):
+    kiwi, source, items = run_tool
+    metadata, _ = run_images
+    metadata[UUID1]["contentType"] = "image/svg+xml"
+    items[0]["result"]["details"] = _image_details()
+    _old_backup(kiwi, source, items)
+    kiwi.db["ExecutionComment"][0]["comment"] = "Human edit"
+    items.append({"testCase": {"key": "MISSING"}, "result": {"details": _image_details(UUID2)}})
+
+    preview = _backup_run(dry_run=True)
+    assert preview.startswith("already in Kiwi |")
+    assert f"{UUID1}: SVG is unsupported" in preview
+    assert "Comments left as is (1)" in preview
+    assert "MISSING: case key is missing" in preview
+    assert preview.endswith("No further action needed.")
+    assert not kiwi.writes
+
+
+@pytest.mark.parametrize("failed_read", ["metadata", "attachments", "comments"])
+def test_repair_preview_with_no_plan_after_a_read_failure_asks_to_preview_again(run_tool, run_images, failed_read):
+    kiwi, source, items = run_tool
+    metadata, _ = run_images
+    items[0]["result"]["details"] = _image_details()
+    _old_backup(kiwi, source, items)
+    if failed_read == "metadata":
+        metadata[UUID1] = {"error": "Metadata unavailable"}
+        failure = "Metadata unavailable"
+    elif failed_read == "attachments":
+        kiwi.denied.add("TestExecution.list_attachments")
+        failure = "File failures (1)"
+    else:
+        execution, = kiwi.db["TestExecution"]
+        kiwi.call("TestExecution.add_attachment", execution["id"], f"img-{UUID1}.png", PNG.data)
+        kiwi.denied.add("TestExecution.get_comments")
+        failure = "Comment failures (1)"
+    kiwi.writes.clear()
+
+    preview = _backup_run(dry_run=True)
+    assert failure in preview
+    assert preview.endswith("Preview the run again.")
+    assert "No further action needed" not in preview and "dry_run=false" not in preview
+    assert not kiwi.writes
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_background_repair_reports_live_progress(monkeypatch, run_tool, run_images, dry_run):
+    from kaspin_kiwi_mcp.test_case.backup.tools import get_import_status
+
+    kiwi, source, items = run_tool
+    items[0]["result"]["details"] = _image_details()
+    for case_id, details in ((8, _image_details(UUID2)), (9, "No file")):
+        key = f"DEMO-{case_id}"
+        kiwi.db["TestCase"].append({**kiwi.db["TestCase"][0], "id": case_id, "tag": key})
+        items.append({"testCase": {"key": key}, "result": {"status": {"name": "Passed"}, "details": details}})
+    _old_backup(kiwi, source, items)
+    items.append({"testCase": {"key": "MISSING"}, "result": {"details": _image_details(UUID3)}})
+
+    metadata_started, allow_metadata = Event(), Event()
+    second_started, allow_second = Event(), Event()
+    metadata = tools.zebrunner.fetch_file_metadata
+    dispatch = kiwi._dispatch
+    second_id, = (row["id"] for row in kiwi.db["TestExecution"] if row["case"] == 8)
+
+    async def pause_metadata(*args):
+        metadata_started.set()
+        assert await asyncio.to_thread(allow_metadata.wait, 5)
+        return await metadata(*args)
+
+    def pause_second(method, *args):
+        if method == "TestExecution.list_attachments" and args[0] == second_id:
+            second_started.set()
+            assert allow_second.wait(5)
+        return dispatch(method, *args)
+
+    monkeypatch.setattr(tools, "BACKGROUND_FROM", 1)
+    monkeypatch.setattr(tools.zebrunner, "fetch_file_metadata", pause_metadata)
+    monkeypatch.setattr(kiwi, "_dispatch", pause_second)
+
+    async def scenario():
+        response = await tools.import_test_run_from_zebrunner(None, URL, dry_run)
+        job_id = response.split(" as job ", 1)[1].split()[0]
+        mode = "repair check in progress" if dry_run else "repair in progress"
+        try:
+            assert await asyncio.to_thread(metadata_started.wait, 5)
+            status = await get_import_status(None, job_id)
+            assert status.startswith(f"running\n{mode} 0/3 |")
+            assert status.endswith("Call get_import_status for progress.")
+            allow_metadata.set()
+
+            assert await asyncio.to_thread(second_started.wait, 5)
+            status = await get_import_status(None, job_id)
+            assert status.startswith(f"running\n{mode} 2/3 |")
+            assert status.endswith("Call get_import_status for progress.")
+        finally:
+            allow_metadata.set()
+            allow_second.set()
+
+        while True:
+            status = await get_import_status(None, job_id)
+            if not status.startswith("running"):
+                return status
+            await asyncio.sleep(0.001)
+
+    final = asyncio.run(asyncio.wait_for(scenario(), 5))
+    expected = "repair dry run" if dry_run else "repaired"
+    assert final.startswith(f"done\n{expected} |")
+    assert "get_import_status" not in final
+
+
+def test_repair_report_caps_each_section_but_keeps_all_failures():
+    url = parse_url(URL)
+    source, items = run_source()
+    report = new_report(url, source, items, True, "admin")
+    report["file_events"] = {
+        "Files to upload": [f"upload {i}" for i in range(61)],
+        "Comments to replace": [f"replace {i}" for i in range(31)],
+        "File failures": [f"file error {i}" for i in range(18)],
+        "Comment failures": [f"comment error {i}" for i in range(17)],
+    }
+
+    output = tools.format_report(report)
+    assert "Files to upload (61):\n" + "".join(f"- upload {i}\n" for i in range(15)) + "- ... and 46 more\n" in output
+    assert "Comments to replace (31):\n" + "".join(f"- replace {i}\n" for i in range(15)) + "- ... and 16 more\n" in output
+    assert "File failures (18):\n" + "".join(f"- file error {i}\n" for i in range(18)) in output
+    assert "Comment failures (17):\n" + "".join(f"- comment error {i}\n" for i in range(17)) in output
+
+
+@pytest.mark.parametrize("invalid_id", [None, 0, "", True, -2, "1"])
+def test_repair_never_removes_comments_with_invalid_ids(run_tool, run_images, invalid_id):
+    kiwi, source, items = run_tool
+    details = items[0]["result"]["details"] = _image_details()
+    _old_backup(kiwi, source, items)
+    old, = kiwi.db["ExecutionComment"]
+    old["id"] = invalid_id
+    execution = old["execution"]
+    kiwi.call("TestExecution.add_attachment", execution, f"img-{UUID1}.png", PNG.data)
+    kiwi.call("TestExecution.add_comment", execution, details.replace(f"/files/{UUID1}", _attachment_path(execution, UUID1)))
+    kiwi.call("TestExecution.add_comment", execution, "Human note")
+    before = deepcopy(kiwi.db["ExecutionComment"])
+    kiwi.writes.clear()
+
+    assert "invalid ID" in _backup_run()
+    assert kiwi.db["ExecutionComment"] == before and not kiwi.writes
+
+
+def test_repair_requires_new_comment_confirmation(run_tool, run_images, monkeypatch):
+    kiwi, source, items = run_tool
+    items[0]["result"]["details"] = _image_details()
+    _old_backup(kiwi, source, items)
+    before = deepcopy(kiwi.db["ExecutionComment"])
+    dispatch = kiwi._dispatch
+
+    def drop_new_comment(method, *args):
+        if method == "TestExecution.add_comment":
+            return {"id": 200, "comment": args[1]}
+        return dispatch(method, *args)
+
+    monkeypatch.setattr(kiwi, "_dispatch", drop_new_comment)
+    assert "Replacement comment was not confirmed" in _backup_run()
+    assert kiwi.db["ExecutionComment"] == before
+    assert all(method != "TestExecution.remove_comment" for method, _ in kiwi.writes)
+
+
+def test_repair_removes_only_strictly_superseded_comments(run_tool, run_images):
+    kiwi, source, items = run_tool
+    details = items[0]["result"]["details"] = _image_details() + "\n" + _image_details()
+    _old_backup(kiwi, source, items)
+    raw, = kiwi.db["ExecutionComment"]
+    execution = raw["execution"]
+    kiwi.call("TestExecution.add_attachment", execution, f"img-{UUID1}.png", PNG.data)
+    corrected = details.replace(f"/files/{UUID1}", _attachment_path(execution, UUID1))
+    partial = kiwi.call("TestExecution.add_comment", execution, details.replace(f"/files/{UUID1}", _attachment_path(execution, UUID1), 1))
+    keep = [kiwi.call("TestExecution.add_comment", execution, corrected) for _ in range(2)]
+    kiwi.writes.clear()
+
+    preview = _backup_run(dry_run=True)
+    assert "Stale comments to delete (replacement already stored) (2)" in preview
+    assert preview.endswith("Run again with dry_run=false after the user agrees.")
+    assert not kiwi.writes
+    assert "Stale comments deleted (2)" in _backup_run()
+    assert kiwi.db["ExecutionComment"] == keep
+    assert kiwi.writes == [("TestExecution.remove_comment", (execution, row["id"])) for row in (raw, partial)]
+
+
+def test_repair_does_not_treat_incomparable_comments_as_stale(run_tool, run_images):
+    kiwi, source, items = run_tool
+    links = [UUID1, UUID2, UUID3]
+    details = items[0]["result"]["details"] = "\n".join(_image_details(uuid) for uuid in links)
+    _old_backup(kiwi, source, items)
+    first, = kiwi.db["ExecutionComment"]
+    execution = first["execution"]
+    for uuid in links:
+        kiwi.call("TestExecution.add_attachment", execution, f"img-{uuid}.png", PNG.data)
+    first["comment"] = details.replace(f"/files/{UUID1}", _attachment_path(execution, UUID1))
+    other = details.replace(f"/files/{UUID2}", _attachment_path(execution, UUID2))
+    other = other.replace(f"/files/{UUID3}", _attachment_path(execution, UUID3))
+    kiwi.call("TestExecution.add_comment", execution, other)
+    kiwi.writes.clear()
+
+    preview = _backup_run(dry_run=True)
+    assert "Comments to replace" in preview and "Stale comments to delete" not in preview
+    assert "Stale comments deleted (2)" in _backup_run()
+    assert [method for method, _ in kiwi.writes] == [
+        "TestExecution.add_comment", "TestExecution.remove_comment", "TestExecution.remove_comment",
+    ]
+
+
+def test_repair_cleans_up_interrupted_replacement_when_more_files_become_available(run_tool, run_images):
+    kiwi, source, items = run_tool
+    details = items[0]["result"]["details"] = _image_details() + "\n" + _image_details(UUID2)
+    _old_backup(kiwi, source, items)
+    raw, = kiwi.db["ExecutionComment"]
+    execution = raw["execution"]
+    kiwi.call("TestExecution.add_attachment", execution, f"img-{UUID1}.png", PNG.data)
+    partial = kiwi.call("TestExecution.add_comment", execution, details.replace(f"/files/{UUID1}", _attachment_path(execution, UUID1)))
+    kiwi.writes.clear()
+
+    assert "Comments still to repair" in _backup_run()
+    assert kiwi.db["ExecutionComment"] == [partial]
+    assert [method for method, _ in kiwi.writes] == ["TestExecution.add_attachment", "TestExecution.remove_comment"]
+    assert "Replacement comments stored (1)" in _backup_run()
+    assert "No further action needed." in _backup_run()
+
+
+def test_failed_deletion_pauses_replacements_but_uploads_continue(run_tool, run_images):
+    kiwi, source, items = run_tool
+    kiwi.db["TestCase"].append({**kiwi.db["TestCase"][0], "id": 8, "tag": "DEMO-8"})
+    items[0]["result"]["details"] = _image_details()
+    items.append({"testCase": {"key": "DEMO-8"}, "result": {"status": {"name": "Passed"}, "details": _image_details(UUID2)}})
+    _old_backup(kiwi, source, items)
+    first, second = deepcopy(kiwi.db["ExecutionComment"])
+    kiwi.denied.add("TestExecution.remove_comment")
+
+    text = _backup_run()
+    assert "deletion failed" in text and "Further replacements paused" in text and "DEMO-8" in text
+    assert len(kiwi.db["ExecutionAttachment"]) == 2
+    assert sum(method == "TestExecution.add_comment" for method, _ in kiwi.writes) == 1
+    assert len(kiwi.db["ExecutionComment"]) == 3
+
+    kiwi.denied.clear()
+    kiwi.writes.clear()
+    assert "Stale comments deleted (2)" in _backup_run()
+    assert kiwi.writes[0] == ("TestExecution.remove_comment", (first["execution"], first["id"]))
+    assert sum(method == "TestExecution.add_comment" for method, _ in kiwi.writes) == 1
+    assert kiwi.writes[-1] == ("TestExecution.remove_comment", (second["execution"], second["id"]))
+
+
+def test_repair_skips_missing_ambiguous_and_unexecuted_cases(run_tool, run_images):
+    kiwi, source, items = run_tool
+    items[0]["result"]["details"] = _image_details()
+    _old_backup(kiwi, source, items)
+    for key in ("AMBIGUOUS", "AMBIGUOUS", "UNEXECUTED"):
+        kiwi.db["TestCase"].append({**kiwi.db["TestCase"][0], "id": 6 + len(kiwi.db["TestCase"]), "tag": key})
+    for key in ("MISSING", "AMBIGUOUS", "UNEXECUTED"):
+        items.append({"testCase": {"key": key}, "result": {"details": _image_details(UUID2)}})
+    items.append({"testCase": {"key": "IGNORED"}, "result": {"details": "No file"}})
+
+    report = _backup_run()
+    assert "MISSING: case key is missing" in report
+    assert "AMBIGUOUS: case key is ambiguous" in report
+    assert "UNEXECUTED: no execution in this run" in report
+    assert "IGNORED" not in report and "Files uploaded (1)" in report
+    assert all(method != "TestExecution.create" for method, _ in kiwi.writes)
+
+
+@pytest.mark.parametrize("interrupt", [True, False])
+def test_failed_image_keeps_original_link_and_can_be_retried(run_tool, run_images, monkeypatch, interrupt):
+    kiwi, _, items = run_tool
+    _, downloads = run_images
+    details = items[0]["result"]["details"] = _image_details() + "\n" + _image_details(UUID2)
+    dispatch = kiwi._dispatch
+
+    def reject_png(method, *args):
+        if method == "TestExecution.add_attachment" and UUID2 in args[1]:
+            raise KiwiError("['Upload a valid image. synthetic-password']")
+        return dispatch(method, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(kiwi, "_dispatch", reject_png)
+        if interrupt:
+            kiwi.fail_after = "TestExecution.add_comment"
+            with pytest.raises(KiwiError, match="TestExecution.add_comment failed"):
+                _backup_run()
+        else:
+            report = _backup_run()
+            assert f"{CASE_KEY} file {UUID2}" in report and "['Upload a valid image. [redacted]']" in report
+            assert "synthetic-password" not in report
+    execution = kiwi.db["TestExecution"][0]["id"]
+    expected_partial = details.replace(f"/files/{UUID1}", _attachment_path(execution, UUID1))
+    assert kiwi.db["ExecutionComment"][0]["comment"] == expected_partial
+    assert kiwi.db["TestRun"][0]["notes"].endswith(INCOMPLETE) == interrupt
+    kiwi.writes.clear()
+
+    assert ("resumed" if interrupt else "repaired") in _backup_run()
+    assert downloads == [UUID1, UUID2, UUID2]
+    comment, = kiwi.db["ExecutionComment"]
+    assert comment["comment"] == expected_partial.replace(f"/files/{UUID2}", _attachment_path(execution, UUID2))
+    assert all(method != "TestExecution.create" for method, _ in kiwi.writes)
+
+
+def test_fully_rewritten_comment_is_not_added_again_on_resume(run_tool, run_images):
+    kiwi, _, items = run_tool
+    _, downloads = run_images
+    items[0]["result"]["details"] = _image_details()
+    kiwi.fail_after = "TestExecution.add_comment"
+    with pytest.raises(KiwiError, match="TestExecution.add_comment failed"):
+        _backup_run()
+    kiwi.writes.clear()
+    assert "resumed" in _backup_run()
+    assert [method for method, _ in kiwi.writes] == ["TestRun.update"]
+    assert downloads == [UUID1]
+
+
+def test_unconfirmed_upload_and_size_mismatch_keep_source_links(run_tool, run_images, monkeypatch):
+    kiwi, _, items = run_tool
+    metadata, downloads = run_images
+    metadata[UUID2]["sizeInBytes"] = 2
+    del metadata[UUID3]
+    details = "\n".join(_image_details(uuid) for uuid in (UUID1, UUID2, UUID3))
+    items[0]["result"]["details"] = details
+    dispatch = kiwi._dispatch
+
+    def miss_attachment(method, *args):
+        return [] if method == "TestExecution.list_attachments" else dispatch(method, *args)
+
+    monkeypatch.setattr(kiwi, "_dispatch", miss_attachment)
+    report = _backup_run()
+    assert f"{UUID1}: Upload was not confirmed" in report
+    assert f"{UUID2}: size mismatch (expected 2 bytes, got 3)" in report
+    assert f"{UUID3}: metadata missing" in report
+    assert downloads == [UUID1, UUID2]
+    assert kiwi.db["ExecutionComment"][0]["comment"] == details
+    assert not kiwi.db["TestRun"][0]["notes"].endswith(INCOMPLETE)
+
+
+def test_file_metadata_batched_errors_and_silent_omissions(monkeypatch):
+    uuids = [f"{i:08x}-a2ce-85d6-f5b3-b3c8476ec68d" for i in range(201)]
+    batches = []
+
+    class Session:
+        async def call(self, method, *, fileUuids):
+            assert method == "list_files_metadata"
+            batches.append(fileUuids)
+            if len(batches) == 2:
+                raise zebrunner.ZebrunnerError("metadata unavailable")
+            return {"items": [{"uuid": fileUuids[0].upper(), **PNG_METADATA}]}
+
+    @asynccontextmanager
+    async def connect(*args):
+        yield Session()
+
+    monkeypatch.setattr(zebrunner, "open_session", connect)
+    result = asyncio.run(fetch_file_metadata(parse_url(URL).base, "shared", "token", [*uuids, uuids[0], "bad"]))
+    assert list(map(len, batches)) == [100, 100, 1]
+    assert uuids[0] in result and uuids[1] not in result and uuids[-1] in result
+    assert result[uuids[100]] == {"error": "metadata unavailable"}
+
+
+def test_files_count_toward_background_threshold(monkeypatch, run_tool, run_images):
+    from kaspin_kiwi_mcp.test_case.backup.tools import get_import_status
+
+    _, _, items = run_tool
+    items[0]["result"]["details"] = _image_details()
+    monkeypatch.setattr(tools, "BACKGROUND_FROM", 1)
+
+    async def scenario():
+        result = await tools.import_test_run_from_zebrunner(None, URL, False)
+        assert "running in the background as job" in result
+        job_id = result.split(" as job ", 1)[1].split()[0]
+        while True:
+            status = await get_import_status(None, job_id)
+            if not status.startswith("running"):
+                return status
+            await asyncio.sleep(0.001)
+
+    assert "Files uploaded (1)" in asyncio.run(asyncio.wait_for(scenario(), 5))

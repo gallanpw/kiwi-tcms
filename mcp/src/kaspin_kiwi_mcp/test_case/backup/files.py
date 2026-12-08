@@ -71,7 +71,7 @@ def file_size(uuid, metadata):
     return size
 
 
-def upload_image(kiwi, case_id, uuid, refs, size, image):
+def upload_image(kiwi, object_id, uuid, refs, size, image, *, object_type="TestCase"):
     extension = _extension(image.mimeType)
     if len(image.data) > 4 * ((MAX_FILE_SIZE + 2) // 3):
         raise ValueError("download over 5 MB")
@@ -83,12 +83,12 @@ def upload_image(kiwi, case_id, uuid, refs, size, image):
         raise ValueError(f"size mismatch (expected {size} bytes, got {length})")
     step = next((ref for ref in refs if isinstance(ref, int)), None)
     prefix = f"step{step}" if step else "img" if "img" in refs else "file"
-    kiwi.call("TestCase.add_attachment", case_id, f"{prefix}-{uuid}.{extension}", image.data)
+    kiwi.call(f"{object_type}.add_attachment", object_id, f"{prefix}-{uuid}.{extension}", image.data)
 
 
-def attachment_paths(kiwi, case_id):
+def attachment_paths(kiwi, object_id, *, object_type="TestCase"):
     paths = defaultdict(list)
-    for attachment in kiwi.call("TestCase.list_attachments", case_id):
+    for attachment in kiwi.call(f"{object_type}.list_attachments", object_id):
         path = urlsplit(attachment["url"]).path
         if not path.startswith("/") or path.startswith("//"):
             continue

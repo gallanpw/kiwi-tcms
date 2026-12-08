@@ -11,7 +11,7 @@ Cara kerja: server MCP ini di-hosting di server Kiwi (`https://<domain-kiwi>/mcp
 | `check_connection(zebrunner_url?)` | Cek login Kiwi dan akses Zebrunner. Jalankan ini pertama kali. |
 | `import_from_zebrunner(url, dry_run=true)` | URL suite (`?suiteId=`): case dari suite itu dan semua child-nya; suite induknya hanya dibuat sebagai plan kosong (case milik induk tidak ikut, tempel URL induknya untuk itu). URL case (`?caseId=`): satu case + plan kosong untuk rantai suite induknya. |
 | `backfill_from_zebrunner(url, dry_run=true)` | Lengkapi cadangan lama dari URL suite (`?suiteId=`) atau case (`?caseId=`). Pratinjau dulu, lalu tulis setelah pengguna setuju. |
-| `import_test_run_from_zebrunner(url, dry_run=true)` | Cadangkan satu test run beserta hasilnya ke Kiwi dari URL `https://<workspace>/projects/KEY/test-runs/395`. Pratinjau dulu, tulis setelah pengguna setuju. |
+| `import_test_run_from_zebrunner(url, dry_run=true)` | Cadangkan satu test run beserta hasil dan screenshot-nya ke Kiwi dari URL `https://<workspace>/projects/KEY/test-runs/395`. Pakai URL yang sama untuk memperbaiki cadangan lama. Pratinjau dulu, tulis setelah pengguna setuju. |
 | `backup_coverage(project?, suite?, show_all=false, refresh=false)` | Lihat cakupan cadangan case, suite, dan run Zebrunner di Kiwi. Hanya membaca. |
 | `get_file_format()` | Format kolom CSV/XLSX/JSON, supaya AI bisa memetakan spreadsheet apa pun. |
 | `import_cases(cases, product, dry_run=true)` | Import data langsung (maks 100 case per panggilan; file lebih besar dikirim bertahap). |
@@ -49,9 +49,13 @@ Akun QA perlu izin `attachments.add_attachment`, `attachments.view_attachment`, 
 
 Product Kiwi bernama sama dengan key project Zebrunner harus sudah ada. Semua test case dicocokkan lewat tag key dalam product itu, termasuk draft dan DISABLED. Untuk key yang hilang, jalankan `import_from_zebrunner` terlebih dahulu. Perbaiki tag ambigu sebelum menulis.
 
-Tool memilih plan terdalam yang mencakup langsung semua case, lalu leluhur bersama terdalam. Jika keduanya tidak tersedia, tool memakai atau membuat plan tingkat atas `Zebrunner Test Runs`. Build aktif `unspecified` harus ada pada versi plan. Tool menyalin konfigurasi, environment, milestone, dan komentar hasil. Pratinjau menghitung hasil yang memiliki issue, lampiran, atau durasi. Hasil run yang masih terbuka tidak disinkronkan ulang. Ulangi impor yang terputus dengan URL yang sama untuk melanjutkannya.
+Tool memilih plan terdalam yang mencakup langsung semua case, lalu leluhur bersama terdalam. Jika keduanya tidak tersedia, tool memakai atau membuat plan tingkat atas `Zebrunner Test Runs`. Build aktif `unspecified` harus ada pada versi plan. Tool menyalin konfigurasi, environment, milestone, komentar hasil, dan gambar. Screenshot di komentar dan lampiran gambar disimpan pada execution masing-masing. Gambar SVG dan file di atas 5 MB tidak didukung. Pratinjau hanya membaca metadata file. Issue dan durasi tidak disalin. Hasil run yang masih terbuka tidak disinkronkan ulang. Ulangi impor yang terputus dengan URL yang sama untuk melanjutkannya.
+
+Untuk memperbaiki cadangan yang sudah selesai, pratinjau dengan URL run yang sama, lalu jalankan dengan `dry_run=false` setelah pengguna setuju. Tool mengunggah gambar yang belum ada dan mengganti tautan yang rusak pada komentar yang masih cocok dengan hasil impor. Komentar lama dihapus setelah komentar baru dipastikan tersimpan. Komentar yang berbeda dari hasil impor dibiarkan. Komentar pengganti memakai nama akun yang menjalankan perbaikan dan waktu perbaikan. Jika akun itu superuser, Kiwi mempertahankan penulis dan tanggal lama.
 
 `KIWI_TEST_RUN_USER` menentukan executor Kiwi, default `admin`. Isinya username atau ID pengguna Kiwi dan wajib diisi. Kiwi memvalidasi akun saat penulisan. Jika executor tidak dikenal, run gagal dibuat dan plan cadangan yang baru dibuat bisa tertinggal kosong. Executor menjadi manager dan default tester run, serta assignee dan tester untuk hasil selain Untested. Login dan izin penulisan tetap memakai akun QA yang memanggil tool. Akun dalam grup Tester dapat memakai tool melalui JSON-RPC tanpa akses staff.
+
+Untuk menyalin gambar, akun QA perlu `attachments.add_attachment` dan `attachments.view_attachment`. Untuk mengganti komentar, akun QA perlu `django_comments.add_comment`, `django_comments.view_comment`, dan `django_comments.delete_comment`.
 
 | Zebrunner | Kiwi |
 |---|---|
@@ -67,7 +71,7 @@ Tool memilih plan terdalam yang mencakup langsung semua case, lalu leluhur bersa
 | Known Issue (Masalah Diketahui) | KNOWN ISSUE |
 | Invalid | INVALID |
 
-Administrator perlu membuat status `KNOWN ISSUE` dan `INVALID` jika belum ada. Status Zebrunner yang tidak dikenal atau status Kiwi yang dibutuhkan tetapi belum tersedia akan memblokir penulisan. Lebih dari 30 case berjalan di latar belakang dan dipantau lewat `get_import_status`. Batasnya 1.000 case per run.
+Administrator perlu membuat status `KNOWN ISSUE` dan `INVALID` jika belum ada. Status Zebrunner yang tidak dikenal atau status Kiwi yang dibutuhkan tetapi belum tersedia akan memblokir penulisan. Jika jumlah execution dan file melebihi 30, tool berjalan di latar belakang dan dipantau lewat `get_import_status`. Batasnya 1.000 case per run.
 
 ## Melihat cakupan cadangan
 
