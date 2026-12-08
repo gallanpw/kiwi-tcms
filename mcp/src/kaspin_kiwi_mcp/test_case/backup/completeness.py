@@ -1,4 +1,5 @@
 """Plan and apply the Zebrunner-only additions to a case backup."""
+import json
 import re
 from collections import defaultdict
 from contextlib import nullcontext
@@ -11,6 +12,8 @@ from .files import FileReferences, attachment_paths, file_size, upload_image
 _KEY = re.compile(r"[A-Za-z][A-Za-z0-9_]*-\d+")
 _DEFAULTS = {"", "No", "Not set", "Other", "Normal", "Actual"}
 _COPIED_FIELDS = {"qaseTags", "testCategory", "qaseParameters"}
+_SEVERITY_FIELDS = ("severity", "qaseSeverity")
+_REQUIREMENT_LIMIT = 255  # max_length of Kiwi's TestCase.requirement
 _WRITE_LOCKS = WeakValueDictionary()
 _WRITE_LOCKS_GUARD = Lock()
 
@@ -20,11 +23,62 @@ def _parameters(case):
     return raw if isinstance(raw, str) and raw.strip() else None
 
 
+def _is_set(value):
+    return value not in (None, [], {}) and str(value).strip() not in _DEFAULTS
+
+
+def _shown(value):
+    if isinstance(value, list):
+        return ", ".join(_shown(item) for item in value)
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return str(value).strip()
+
+
 def _tag_names(case):
     fields = case.get("customField") or {}
     tags = (fields.get("qaseTags") or "").splitlines()
     tags.append(fields.get("testCategory") or "")
+    tags.extend(f"severity:{_shown(fields[name])}" for name in _SEVERITY_FIELDS if _is_set(fields.get(name)))
+    if case.get("deprecated"):
+        tags.append("deprecated")
+    state = case.get("automationState")
+    if isinstance(state, dict):
+        state = state.get("name")
+    if state and state not in ("Manual", "Not Automated"):
+        tags.append(f"automation:{state}")
     return dict.fromkeys(name.strip() for name in tags if name.strip())
+
+
+def _case_fields(case):
+    """Values for Kiwi's requirement and notes fields; empty ones are left out."""
+    requirements = []
+    for item in case.get("requirements") or ():
+        if isinstance(item, dict):
+            parts = [str(item[name]) for name in ("source", "reference") if item.get(name)]
+            requirements.append(" ".join(parts).strip() or _shown(item))
+        else:
+            requirements.append(str(item).strip())
+
+    fitting = []
+    for entry in requirements:
+        if len(", ".join([*fitting, entry])) > _REQUIREMENT_LIMIT:
+            break
+        fitting.append(entry)
+
+    # Sorted so that a repeated run renders the same text whatever order the source uses.
+    notes = [
+        f"{name}: {_shown(value)}" for name, value in sorted((case.get("customField") or {}).items())
+        if name not in _COPIED_FIELDS and name not in _SEVERITY_FIELDS and _is_set(value)
+    ]
+    if len(fitting) < len(requirements):
+        notes.append("requirements: " + ", ".join(requirements))
+    values = {
+        "requirement": ", ".join(fitting).strip(),
+        # Kiwi shows notes as one paragraph, so the separator must survive without line breaks.
+        "notes": ("[Zebrunner]\n" + ";\n".join(notes)).strip() if notes else "",
+    }
+    return {name: value for name, value in values.items() if value}
 
 
 class CaseText:
@@ -74,27 +128,13 @@ class Backup:
         self.written = defaultdict(list)
         self.skipped = defaultdict(list)
         self.unsupported = defaultdict(list)
-        self.omissions = defaultdict(list)
         self.files = []
         self.failures = []
         self.preview_changes = defaultdict(list)
-        for case in pivot["cases"]:
-            key = case["key"]
-            for field in ("requirements", "deprecated"):
-                if case.get(field):
-                    self.omissions[field].append(key)
-            state = case.get("automationState")
-            if isinstance(state, dict):
-                state = state.get("name")
-            if state and state not in ("Manual", "Not Automated"):
-                self.omissions["automationState"].append(key)
-            for name, value in (case.get("customField") or {}).items():
-                if name not in _COPIED_FIELDS and value is not None and str(value).strip() not in _DEFAULTS:
-                    self.omissions[f"custom field {name}"].append(key)
         report["backup"] = {
             "backfill": backfill, "planned": self.planned, "written": self.written,
             "files": self.files, "failures": self.failures, "unsupported": self.unsupported,
-            "skipped": self.skipped, "omissions": self.omissions,
+            "skipped": self.skipped,
             "preview_changes": self.preview_changes,
         }
 
@@ -152,6 +192,36 @@ class Backup:
                     self.written["tags"].append(key)
                 except Exception as exc:
                     self._failed(f"{key} tag {name!r}", exc)
+
+    def _fields(self, kiwi, case, current):
+        """Fill Kiwi's empty requirement and notes fields; never overwrite a filled one."""
+        key = case["key"]
+        values = {}
+        for name, value in _case_fields(case).items():
+            stored = ((current or {}).get(name) or "").strip()
+            if not stored:
+                values[name] = value
+            elif stored != value:
+                self.skipped[f"{name} left as is (already filled in Kiwi)"].append(key)
+        if not values:
+            return
+        for name in values:
+            self.planned[name].append(key)
+        if self.dry_run:
+            self.preview_changes[key].extend(f"set {name}" for name in values)
+            return
+        label = " and ".join(values)
+        try:
+            latest = kiwi.first("TestCase.filter", {"id": current["id"]})
+            if (not latest or latest["case_status__name"] == "DISABLED"
+                    or any((latest.get(name) or "").strip() for name in values)):
+                self.skipped[f"{label} left as is (changed during backup)"].append(key)
+                return
+            kiwi.call("TestCase.update", current["id"], values)
+            for name in values:
+                self.written[name].append(key)
+        except Exception as exc:
+            self._failed(f"{key} {label}", exc)
 
     def _files(self, kiwi, key, case_id, refs):
         paths, planned, listing_error = {}, set(), None
@@ -248,6 +318,7 @@ class Backup:
     def complete_case(self, kiwi, case, current=None, *, new=False):
         case_id = current["id"] if current is not None else None
         self._tags(kiwi, case, case_id, new)
+        self._fields(kiwi, case, current)
         paths, planned = self._files(kiwi, case["key"], case_id, self.refs.for_case(case))
         if current is None:
             current = {"text": case_text(case, parameters=_parameters(case))}
@@ -328,6 +399,7 @@ def format_backup_report(report):
             f"({_labels(key for key, _, _, _ in files)})"
         )
     for feature, label in (("tags", "tags to add"), ("parameters", "cases with parameters"),
+                           ("requirement", "requirements to set"), ("notes", "notes to write"),
                            ("suite descriptions", "suite descriptions"), ("inline links", "inline links to rewrite")):
         if labels := planned.get(feature):
             lines.append(f"{label}: {len(labels)} ({_labels(labels)})")
@@ -340,8 +412,6 @@ def format_backup_report(report):
         lines.append(f"files that cannot be copied: {len(unsupported)}")
         for (uuid, reason), labels in unsupported.items():
             lines.append(f"  {uuid}: {reason} ({len(labels)} cases: {_labels(labels)})")
-    for label, keys in backup["omissions"].items():
-        lines.append(f"NOT COPIED: {label}: {len(keys)} cases ({_labels(keys)})")
     for label, keys in backup["skipped"].copy().items():
         lines.append(f"{label}: {len(keys)} ({_labels(keys)})")
     if not report["dry_run"]:
