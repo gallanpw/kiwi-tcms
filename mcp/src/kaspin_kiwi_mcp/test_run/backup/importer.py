@@ -1,11 +1,12 @@
 """Plan and write one Zebrunner backup through Kiwi's RPC API."""
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from threading import Lock
 
 from ...core.kiwi import KiwiError
 from ...test_case.common.importer import PLAN_TYPE, VERSION
+from .files import COMMENTS_TO_REPLACE, FILES_TO_UPLOAD, STALE_COMMENTS_TO_DELETE, RunFiles
 
 STATUS_MAP = {
     "passed": "PASSED",
@@ -23,6 +24,8 @@ STATUS_MAP = {
 FALLBACK_PLAN = "Zebrunner Test Runs"
 MARKER = "Imported from Zebrunner: "
 INCOMPLETE = "Import incomplete. Run the same import again to finish it."
+FILE_EVENT_LIMIT = 15
+FAILURE_SECTIONS = ("File failures", "Comment failures")
 _fallback_lock = Lock()
 
 
@@ -71,7 +74,6 @@ def new_report(url, run, items, dry_run, executor):
         "properties": _properties(run),
         "comments": sum(bool(_details(item).strip()) for item in items),
         "issues": sum(bool(result.get("issue")) for result in results),
-        "attachments": sum(bool(result.get("attachments")) for result in results),
         "durations": sum(result.get("executionTimeInMillis") is not None for result in results),
         "non_confirmed": 0,
         "open": not run.get("closed"),
@@ -82,9 +84,10 @@ def new_report(url, run, items, dry_run, executor):
 
 
 def format_report(report):
+    report = report.copy()
     mode = report["mode"]
-    if mode == "in progress":
-        mode += f" {report['processed']}/{report['total']}"
+    if mode.endswith("in progress"):
+        mode += f" {report['processed']}/{report.get('repair_total', report['total'])}"
     run_id = f" (Kiwi run #{report['run_id']})" if report["run_id"] is not None else ""
     plan = report["plan"] or "undetermined"
     if report["plan_new"]:
@@ -96,8 +99,7 @@ def format_report(report):
         f"Plan: {plan} | Build: {report['build'] or 'undetermined'} | Executor: {report['executor']}",
         f"Executions: {report['total']} ({statuses}) | Non-CONFIRMED cases: {report['non_confirmed']}",
         f"Properties: {properties} | Comments to copy: {report['comments']}",
-        f"Not copied: {report['issues']} executions with issues, {report['attachments']} with attachments, "
-        f"{report['durations']} with durations.",
+        f"Not copied: {report['issues']} executions with issues, {report['durations']} with durations.",
     ]
     if report["open"]:
         lines.append("Warning: The Zebrunner run is still open. Results are not re-synced later.")
@@ -108,6 +110,14 @@ def format_report(report):
     if report["problems"]:
         lines.append("Blocking problems:")
         lines.extend(f"- {problem}" for problem in report["problems"])
+    for label, entries in report.get("file_events", {}).copy().items():
+        total = len(entries)
+        if total:
+            shown = total if label in FAILURE_SECTIONS else min(total, FILE_EVENT_LIMIT)
+            lines.append(f"{label} ({total}):")
+            lines.extend(f"- {entry}" for entry in entries[:shown])
+            if shown < total:
+                lines.append(f"- ... and {total - shown} more")
     lines.append(report["next"])
     return "\n".join(lines)
 
@@ -200,6 +210,10 @@ def _preflight_plan(kiwi, product_id, case_ids, report):
     return plan, build
 
 
+def _cases_for_key(kiwi, product_id, key):
+    return kiwi.call("TestCase.filter", {"tag__name": key, "category__product": product_id}) if key else []
+
+
 def _match_cases(kiwi, product_id, items, report):
     matched = {}
     missing, ambiguous = [], []
@@ -209,7 +223,7 @@ def _match_cases(kiwi, product_id, items, report):
     if repeated:
         problems.append("Repeated Zebrunner case keys: " + ", ".join(repeated))
     for key in dict.fromkeys(keys):
-        cases = kiwi.call("TestCase.filter", {"tag__name": key, "category__product": product_id}) if key else []
+        cases = _cases_for_key(kiwi, product_id, key)
         if not cases:
             missing.append(key or "(blank)")
         elif len(cases) > 1:
@@ -260,25 +274,96 @@ def _start_date(run):
     return date.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def import_run(kiwi, url, source, items, dry_run, report):
+def _repair_run(kiwi, product_id, repair_items, executions, dry_run, report, files):
+    by_case = defaultdict(list)
+    for execution in executions:
+        by_case[execution["case"]].append(execution["id"])
+    pending = []
+    for item, source in repair_items:
+        key = _case_key(item)
+        cases = _cases_for_key(kiwi, product_id, key)
+        if len(cases) != 1:
+            reason = "case key is ambiguous" if cases else "case key is missing in Kiwi"
+            files.events["Skipped items"].append(f"{key or '(blank)'}: {reason}")
+            report["processed"] += 1
+            continue
+        case_id = cases[0]["id"]
+        execution_ids = by_case[case_id]
+        if len(execution_ids) != 1:
+            reason = "multiple executions in this run" if execution_ids else "no execution in this run"
+            files.events["Skipped items"].append(f"{key}: {reason}")
+            report["processed"] += 1
+            continue
+        pending.append((key, execution_ids[0], source))
+
+    targets = Counter(execution_id for _, execution_id, _ in pending)
+    for key, execution_id, source in pending:
+        try:
+            if targets[execution_id] > 1:
+                files.events["Skipped items"].append(f"{key}: multiple source results match this execution")
+                continue
+            paths = files.paths(kiwi, execution_id, source, key)
+            if paths is None:
+                files.events["Skipped items"].append(f"{key}: could not read the execution's attachments")
+                continue
+            paths = files.copy(kiwi, execution_id, source, key, paths, dry_run)
+            try:
+                comments = kiwi.call("TestExecution.get_comments", execution_id)
+            except Exception as exc:
+                files.events["Comment failures"].append(f"{key}: {exc}")
+                continue
+            files.repair_comments(kiwi, execution_id, source, key, comments, paths, dry_run)
+        finally:
+            report["processed"] += 1
+
+    mode, next_step = "already in Kiwi", "No further action needed."
+    if dry_run:
+        if any(files.events.get(label) for label in (FILES_TO_UPLOAD, COMMENTS_TO_REPLACE, STALE_COMMENTS_TO_DELETE)):
+            mode, next_step = "repair dry run", "Run again with dry_run=false after the user agrees."
+        elif any(files.events.get(label) for label in FAILURE_SECTIONS):
+            mode, next_step = "repair dry run", "Preview the run again."
+    else:
+        if any(files.events.get(label) for label in ("Files uploaded", "Replacement comments stored", "Stale comments deleted")):
+            mode, next_step = "repaired", f"Open Kiwi run #{report['run_id']} to review the repairs."
+        if any(files.events.get(label) for label in (*FAILURE_SECTIONS, "Comments still to repair")):
+            next_step = "Run the same backup again to retry pending files or comments."
+    report.update(mode=mode, next=next_step)
+
+
+def import_run(kiwi, url, source, items, dry_run, report, files=None, load_metadata=None):
+    files = files if files is not None else RunFiles(url.base, items)
+    if files.count:
+        report["file_events"] = files.events
     product = kiwi.first("Product.filter", {"name": url.project})
     existing = _find_run(kiwi, product["id"], url) if product else None
+    notes = _completed_notes(existing) if existing else None
+    repair_items = []
+    if existing:
+        report.update(run_id=existing["id"], plan=existing["plan__name"], build=existing["build__name"])
+        if notes is None and files.count:
+            repair_items = [(item, result) for item, result in zip(items, files.executions) if result.refs]
+            report.update(mode="repair check in progress" if dry_run else "repair in progress",
+                          repair_total=len(repair_items), comments=0)
+    if files.count and load_metadata is not None:
+        files.metadata = load_metadata()
     problems = report["problems"]
     if existing:
-        notes = _completed_notes(existing)
-        report.update(run_id=existing["id"], plan=existing["plan__name"], build=existing["build__name"])
         if notes is None:
             query = {"run": existing["id"]}
             executions = kiwi.call("TestExecution.filter", query)
             properties = kiwi.call("TestRun.properties", query)
             cases = kiwi.call("TestCase.filter", {"executions__run": existing["id"]}) if executions else []
             report.update(
-                mode="already in Kiwi", comments=0, next="No further action needed.", total=len(executions),
+                comments=0, total=len(executions),
                 executor=existing["default_tester__username"] or existing["manager__username"],
                 statuses=Counter(row["status__name"] for row in executions),
                 properties=[(row["name"], row["value"]) for row in properties],
                 non_confirmed=sum(case["case_status__name"] != "CONFIRMED" for case in cases),
             )
+            if repair_items:
+                _repair_run(kiwi, product["id"], repair_items, executions, dry_run, report, files)
+            else:
+                report.update(mode="already in Kiwi", next="No further action needed.")
             return
         report["resume"] = True
 
@@ -335,18 +420,17 @@ def import_run(kiwi, url, source, items, dry_run, report):
         }
 
     pending = []
-    for sortkey, item in enumerate(items, start=1):
-        case = matched[_case_key(item)]
+    for sortkey, (item, result_files) in enumerate(zip(items, files.executions), start=1):
+        key = _case_key(item)
+        case = matched[key]
         case_id = case["id"]
         execution_id = executions.get(case_id)
-        details = _details(item)
-        if not details.strip() or (
-            execution_id is not None and any(
-                row["comment"].strip() == details.strip()
-                for row in kiwi.call("TestExecution.get_comments", execution_id)
-            )
-        ):
-            details = None
+        paths = files.paths(kiwi, execution_id, result_files, key)
+        comments = (kiwi.call("TestExecution.get_comments", execution_id)
+                    if execution_id is not None and result_files.details.strip() else [])
+        copy_comment = bool(result_files.details.strip()) and not (
+            result_files.matching_comments(comments, paths or {}) or (paths is None and comments)
+        )
         values = None
         if execution_id is None:
             # TestCase.history follows the historical model's newest-first ordering.
@@ -360,12 +444,17 @@ def import_run(kiwi, url, source, items, dry_run, report):
                 "case": case_id, "case_text_version": history[0]["history_id"], "status": status_ids[status],
                 "assignee": user, "tested_by": user, "sortkey": sortkey * 10,
             }
-        pending.append((execution_id, values, details))
-    report["comments"] = sum(bool(details) for _, _, details in pending)
+        pending.append((key, execution_id, values, result_files, paths, comments, copy_comment))
+    report["comments"] = sum(copy_comment for *_, copy_comment in pending)
     if problems:
         report.update(mode="dry run" if dry_run else "blocked", next="Resolve the listed problems and preview again.")
         return
     if dry_run:
+        for key, execution_id, _, result_files, paths, comments, copy_comment in pending:
+            files.copy(kiwi, execution_id, result_files, key, paths, dry_run=True)
+            if result_files.refs and paths is not None and comments and not copy_comment:
+                files.repair_comments(kiwi, execution_id, result_files, key, comments, paths, dry_run=True,
+                                      report_unmatched=False)
         report["next"] = "Run again with dry_run=false after the user agrees."
         return
 
@@ -394,14 +483,20 @@ def import_run(kiwi, url, source, items, dry_run, report):
     for name, value in report["properties"]:
         if _property_key(name, value) not in existing_properties:
             _write(kiwi, "TestRun.add_property", run_id, name, value)
-    for execution_id, values, details in pending:
+    for key, execution_id, values, result_files, paths, comments, copy_comment in pending:
         if values is not None:
             execution_id = _write(
                 kiwi, "TestExecution.create", {**values, "run": run_id, "build": build_id},
                 executor=executor if values["assignee"] is not None else None,
             )["id"]
-        if details:
-            _write(kiwi, "TestExecution.add_comment", execution_id, details)
+            paths = files.paths(kiwi, execution_id, result_files, key)
+        stored_paths = files.copy(kiwi, execution_id, result_files, key, paths, dry_run=False)
+        if copy_comment:
+            _write(kiwi, "TestExecution.add_comment", execution_id, result_files.rewrite(stored_paths))
+        elif result_files.refs and paths is not None and comments:
+            comments = kiwi.call("TestExecution.get_comments", execution_id)
+            files.repair_comments(kiwi, execution_id, result_files, key, comments, stored_paths, dry_run=False,
+                                  report_unmatched=False)
         report["processed"] += 1
     update = {"notes": notes}
     if existing:
@@ -409,3 +504,5 @@ def import_run(kiwi, url, source, items, dry_run, report):
         update["plan"] = existing["plan"]
     _write(kiwi, "TestRun.update", run_id, update)
     report.update(mode="resumed" if existing else "imported", next=f"Open Kiwi run #{run_id} to review the backup.")
+    if any(files.events.get(label) for label in ("File failures", "Comment failures", "Comments still to repair")):
+        report["next"] += " Run the same backup again to retry pending files or comments."

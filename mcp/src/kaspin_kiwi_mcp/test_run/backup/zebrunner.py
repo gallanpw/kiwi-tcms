@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 
 from ...core import zebrunner
 from ...core.runtime import _redact_secrets
+from ...test_case.backup.files import UUID
 
 RUN_PATH = re.compile(r"/projects/([^/\s]+)/test-runs/([0-9]+)/?")
 
@@ -61,3 +62,23 @@ async def fetch_run(base, username, token, url):
         if not isinstance(exc, zebrunner.ZebrunnerError):
             reason = f"{type(exc).__name__}: {reason}"
         raise zebrunner.ZebrunnerError(_redact_secrets(reason, token)) from None
+
+
+async def fetch_file_metadata(base, username, token, uuids):
+    uuids = list(dict.fromkeys(uuid for uuid in uuids if UUID.fullmatch(uuid)))
+    metadata = {}
+    if not uuids:
+        return metadata
+    try:
+        async with zebrunner.open_session(base, username, token) as session:
+            for start in range(0, len(uuids), zebrunner.PAGE_SIZE):
+                batch = uuids[start:start + zebrunner.PAGE_SIZE]
+                try:
+                    data = await session.call("list_files_metadata", fileUuids=batch)
+                    metadata.update((item["uuid"].lower(), item) for item in data.get("items", ()))
+                except Exception as exc:
+                    metadata.update((uuid, {"error": zebrunner._explain(exc)}) for uuid in batch)
+    except Exception as exc:
+        for uuid in uuids:
+            metadata.setdefault(uuid, {"error": zebrunner._explain(exc)})
+    return metadata
