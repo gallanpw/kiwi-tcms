@@ -61,6 +61,8 @@ Untuk menyalin gambar, akun QA perlu `attachments.add_attachment` dan `attachmen
 |---|---|
 | Passed | PASSED |
 | Passed with notes | PASSED WITH NOTE |
+| Pass With Note | PASSED WITH NOTE |
+| Passed W/Note | PASSED WITH NOTE |
 | Failed | FAILED |
 | Retest | RETEST |
 | Blocked | BLOCKED |
@@ -70,8 +72,9 @@ Untuk menyalin gambar, akun QA perlu `attachments.add_attachment` dan `attachmen
 | Aborted / System Error (Error Sistem/Env) | ERROR |
 | Known Issue (Masalah Diketahui) | KNOWN ISSUE |
 | Invalid | INVALID |
+| To Be Discuss | TO BE DISCUSS |
 
-Administrator perlu membuat status `KNOWN ISSUE` dan `INVALID` jika belum ada. Status Zebrunner yang tidak dikenal atau status Kiwi yang dibutuhkan tetapi belum tersedia akan memblokir penulisan. Jika jumlah execution dan file melebihi 30, tool berjalan di latar belakang dan dipantau lewat `get_import_status`. Batasnya 1.000 case per run.
+Administrator perlu membuat status `KNOWN ISSUE`, `INVALID`, dan `TO BE DISCUSS` jika dibutuhkan dan belum ada. Status Zebrunner yang tidak dikenal atau status Kiwi yang dibutuhkan tetapi belum tersedia akan memblokir penulisan. Jika jumlah execution dan file melebihi 30, tool berjalan di latar belakang dan dipantau lewat `get_import_status`. Batasnya 1.000 case per run.
 
 ## Melihat cakupan cadangan
 
