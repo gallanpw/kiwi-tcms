@@ -713,6 +713,43 @@ def _old_backup(kiwi, source, items):
     kiwi.writes.clear()
 
 
+@pytest.mark.parametrize(("name", "expected_status"), [
+    ("Pass With Note", "PASSED WITH NOTE"),
+    ("Passed W/Note", "PASSED WITH NOTE"),
+    ("To Be Discuss", "TO BE DISCUSS"),
+    (" \tTO be DISCUSS (Translated)  ", "TO BE DISCUSS"),
+])
+def test_backup_maps_new_zebrunner_statuses_in_preview_and_write(run_tool, name, expected_status):
+    kiwi, _, items = run_tool
+    items[0]["result"]["status"]["name"] = name
+    kiwi.db["TestExecutionStatus"].append({"id": 8, "name": expected_status})
+
+    preview = _backup_run(dry_run=True)
+    assert f"Executions: 1 ({expected_status} 1)" in preview
+    assert "Blocking problems" not in preview and not kiwi.writes
+
+    assert _backup_run().startswith("imported |")
+    execution, = kiwi.db["TestExecution"]
+    assert execution["status__name"] == expected_status
+    assert (execution["assignee"], execution["tested_by"]) == ("admin", "admin")
+
+
+@pytest.mark.parametrize(("name", "problem"), [
+    ("To Be Discuss", "Missing Kiwi execution statuses: TO BE DISCUSS. Ask an administrator to add them."),
+    ("Passed With Note", "Unknown Zebrunner execution statuses: Passed With Note"),
+    ("To Be Discuss (First) (Second)", "Unknown Zebrunner execution statuses: To Be Discuss (First) (Second)"),
+])
+def test_backup_blocks_missing_or_unknown_execution_statuses(run_tool, name, problem):
+    kiwi, _, items = run_tool
+    items[0]["result"]["status"]["name"] = name
+
+    assert f"Blocking problems:\n- {problem}\n" in _backup_run(dry_run=True)
+    result = _backup_run()
+    assert result.startswith("blocked |")
+    assert f"Blocking problems:\n- {problem}\n" in result
+    assert not kiwi.writes
+
+
 def test_new_run_copies_union_and_preserves_comment_text(run_tool, run_images):
     kiwi, _, items = run_tool
     _, downloads = run_images

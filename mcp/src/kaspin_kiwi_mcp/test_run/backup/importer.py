@@ -11,6 +11,8 @@ from .files import COMMENTS_TO_REPLACE, FILES_TO_UPLOAD, STALE_COMMENTS_TO_DELET
 STATUS_MAP = {
     "passed": "PASSED",
     "passed with notes": "PASSED WITH NOTE",
+    "pass with note": "PASSED WITH NOTE",
+    "passed w/note": "PASSED WITH NOTE",
     "failed": "FAILED",
     "retest": "RETEST",
     "blocked": "BLOCKED",
@@ -20,6 +22,7 @@ STATUS_MAP = {
     "aborted / system error": "ERROR",
     "known issue": "KNOWN ISSUE",
     "invalid": "INVALID",
+    "to be discuss": "TO BE DISCUSS",
 }
 FALLBACK_PLAN = "Zebrunner Test Runs"
 MARKER = "Imported from Zebrunner: "
