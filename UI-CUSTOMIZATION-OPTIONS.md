@@ -69,11 +69,87 @@ Pendekatan hibrida dengan dasar opsi 1:
 2. Seberapa sering tim ingin mengikuti update upstream? Jika jarang, opsi 2 masih masuk akal.
 3. Langkah konkret berikutnya: buat daftar 50 file yang diubah, dikelompokkan menjadi "bisa di-override" dan "perlu patch core".
 
+## Diskusi lanjutan 2026-12-08: UI baru dengan HTMX
+
+Status: **bahan diskusi, belum ada keputusan, belum ada kode.**
+
+### Kebutuhan tim QA
+
+- Semua akun QA bisa melihat semua project, test case, dan test run (di Zebrunner dulu memakai satu akun bersama).
+- Dashboard menampilkan semua project.
+- Halaman daftar dan detail test case serta test run lebih mudah dibaca. Tampilan sekarang dinilai membingungkan dan jadul.
+- Yang merawat: tim QA.
+- Saran lead engineer: pendekatan bridging (opsi 1).
+- Fitur Project dari `re-ui` sepertinya tidak dibutuhkan (menjawab pertanyaan terbuka no. 1). Bila dikonfirmasi, langkah 3 pada Rekomendasi sementara tidak perlu dikerjakan.
+
+### Kondisi sekarang
+
+- Kiwi tidak membatasi data per project: halaman cari dan detail menampilkan semua data untuk akun yang punya izin lihat. Yang tersaring per akun adalah dashboard beserta link "SEE ALL"-nya. Dashboard semua data saat ini hanya untuk superuser.
+- API RPC Kiwi tidak punya pagination. Per 2026-12-08 ada 11.662 test case, jadi halaman daftar baru harus melakukan pagination sendiri.
+- Halaman Kiwi memakai Bootstrap 3 dan PatternFly 3.
+
+### Usulan: app Django terpisah + HTMX + Tailwind
+
+"App Django" di sini bukan server Django baru. Kiwi sendiri aplikasi Django, dan kita menambah satu app milik kita di luar folder `Kiwi/`. Tetap satu server, satu proses, satu database, satu login.
+
+```
+Kiwi/                  upstream, tidak diubah
+kiwi_custom_package/   sudah ada: dashboard superuser
+kaspin_ui/             usulan: halaman baru di bawah /k/
+```
+
+### Mengapa HTMX, bukan React/Svelte
+
+HTMX adalah satu file JavaScript kecil. Server mengirim potongan HTML dari template Django, sehingga tidak perlu bundler, routing di browser, atau state management. Django sudah punya template partials bawaan (`{% partialdef %}`) yang cocok untuk ini.
+
+| | HTMX | React / Svelte |
+|---|---|---|
+| Login, CSRF, izin | memakai milik Django langsung | perlu lapisan API |
+| Daftar besar | pagination lewat ORM | harus membuat endpoint sendiri |
+| Build dan deploy | hanya CSS Tailwind | bundler dan dependensi JavaScript |
+| Perawatan oleh QA | template Django, hampir tanpa JavaScript | perlu menguasai framework JavaScript |
+| Cocok untuk | daftar, detail, filter, form, dashboard | layar sangat interaktif, misalnya drag and drop |
+
+"Lebih ringan" terutama berarti lebih sedikit bagian yang harus dirawat. Kecepatan halaman tetap bergantung pada query dan pagination, dan setiap interaksi kembali ke server. Bila nanti ada satu layar yang butuh interaksi berat, Svelte bisa dipasang di layar itu saja.
+
+### Hal yang harus dijaga
+
+- Buat halaman baru di `/k/`, jangan menimpa template asli. Halaman lama tetap jadi cadangan.
+- Jangan memuat Tailwind di halaman lama: reset CSS-nya akan merusak Bootstrap 3.
+- Query ORM tidak memeriksa izin, jadi setiap view harus memeriksanya sendiri.
+- Tahap awal baca saja. Ubah data dan eksekusi tetap di halaman Kiwi (tombol "Buka di Kiwi"). Bila kelak menulis data, lewat form atau API Kiwi supaya riwayat dan aturannya tetap jalan.
+- Simpan `htmx.min.js` dan CSS di repo, tanpa CDN dan tanpa script inline, supaya cocok dengan Content-Security-Policy upstream. Untuk alasan yang sama hindari `hx-on` dan filter event HTMX (butuh `eval`).
+- Halaman baru membaca model Kiwi, jadi perlu dites ulang setiap pin submodule dinaikkan.
+- `deploy/server/update.sh` perlu tambahan langkah build CSS.
+
+### Acuan tampilan
+
+- [UnitTCMS](https://github.com/kimatata/unittcms) ([demo](https://www.unittcms.org/en/projects)): menu samping per project, folder di kiri dan tabel di kanan, ringkasan dan grafik di halaman project. Pola ini cocok dengan data kita: Product menjadi project, test plan induk-anak menjadi folder. Dipakai sebagai acuan desain saja:
+  - Mengganti Kiwi dengan UnitTCMS tidak disarankan: database sendiri (SQLite), data harus dimigrasi ulang, MCP harus ditulis ulang.
+  - Memakai frontend-nya di atas Kiwi tidak disarankan: Next.js/React yang dibuat untuk API miliknya sendiri.
+  - Jangan menyalin kodenya: lisensinya GPL-3.0, sedangkan Kiwi GPL-2.0. Komponen siap pakai seperti daisyUI bisa dipakai untuk tampilan serupa tanpa JavaScript.
+- minizeb (buatan sendiri): direktorinya masih di laptop lain, menyusul.
+
+### Tahapan yang diusulkan
+
+| Tahap | Halaman | Isi |
+|---|---|---|
+| 1 | Dashboard per project | semua project: jumlah case, run, status hasil |
+| 2 | Test run: daftar dan detail | filter project dan status, komentar, screenshot |
+| 3 | Test case: daftar dan detail | folder, cari, filter, pagination |
+
+### Langkah berikut
+
+- [ ] Salin direktori minizeb ke laptop kerja, tinjau sebagai acuan kedua.
+- [ ] Mockup 3 layar (dashboard semua project, daftar test case, detail test run) dengan data contoh, bahas dengan rekan QA dan lead engineer.
+- [ ] Putuskan teknologinya, lalu buat satu halaman percobaan dengan pagination.
+- [ ] Putuskan apakah dashboard semua data diperluas ke akun QA lebih dulu sebagai perbaikan cepat.
+
 ---
 
 # Catatan implementasi: dashboard superuser (contoh opsi 1)
 
-> **Penanda untuk pembaca:** semua bagian di ATAS garis pemisah ini (Tiga ide, Perbandingan, Kondisi `re-ui`, Rekomendasi, Pertanyaan terbuka) adalah **bahan diskusi** tentang 3 ide pengelolaan perubahan UI. Bagian di BAWAH ini adalah **catatan pekerjaan yang sudah dilakukan** (commit `b35e4c0`), bukan bagian dari diskusi. Ini contoh nyata opsi 1: `Kiwi` tidak diubah.
+> **Penanda untuk pembaca:** semua bagian di ATAS garis pemisah ini (Tiga ide, Perbandingan, Kondisi `re-ui`, Rekomendasi, Pertanyaan terbuka, Diskusi lanjutan) adalah **bahan diskusi** tentang pengelolaan perubahan UI. Bagian di BAWAH ini adalah **catatan pekerjaan yang sudah dilakukan** (commit `b35e4c0`), bukan bagian dari diskusi. Ini contoh nyata opsi 1: `Kiwi` tidak diubah.
 
 ## Masalah
 
