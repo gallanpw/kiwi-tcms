@@ -30,6 +30,16 @@ nano .env                              # isi KIWI_SECRET_KEY, password DB, host
 
 `KIWI_DB_PASSWORD` harus sama dengan password role `kiwi` di PostgreSQL.
 
+### Pendaftaran akun
+
+Pendaftaran mandiri **tertutup** secara default (`KIWI_REGISTRATION_ENABLED=False`): `/accounts/register/` membalas 404 dan tautan "Register" hilang. Bila diisi `True`, siapa pun yang bisa membuka server dapat mendaftar dan akunnya langsung aktif tanpa verifikasi email (`kiwi_custom_package/register.py`). Setelah mengubah nilai ini, `sudo systemctl restart kiwi`.
+
+Menambah user (hanya superuser atau grup `Administrator`):
+
+1. Buka `/admin/auth/user/add/`, isi username dan password (minimal 10 karakter).
+2. Di halaman berikutnya centang **Staff status** dan tambahkan grup yang sesuai (biasanya `Tester`). Keduanya tidak otomatis untuk akun buatan admin.
+3. Email diisi lewat tautan "Reset email address". Tautan itu **menonaktifkan akun** sampai email dikonfirmasi, jadi tanpa SMTP centang **Active** lagi sesudahnya.
+
 ## 2. Gunicorn dan file static
 
 ```bash
@@ -161,7 +171,7 @@ Perilaku `PartOf=` mengikuti dokumentasi systemd dan belum diuji di server ini. 
 
 ## Catatan
 
-- Ganti password `admin` dengan yang kuat. Batasi pembuatan akun jika perlu.
+- Ganti password `admin` dengan yang kuat. Pembuatan akun: lihat [Pendaftaran akun](#pendaftaran-akun).
 - `.env` berisi rahasia, tetap di-ignore git (`chmod 600`).
 - Dependency npm Kiwi punya peringatan `npm audit` (moderate), berasal dari upstream. Batasi akses jaringan (VPN atau allowlist IP kantor) bila memungkinkan.
 - Troubleshooting: `journalctl -u kiwi -n 100`, `sudo tail /var/log/nginx/error.log`. `502` berarti gunicorn mati. `400 Bad Request` biasanya `ALLOWED_HOSTS`. `403 CSRF` biasanya `CSRF_TRUSTED_ORIGINS`. CSS hilang berarti `collectstatic` atau izin `/var/www/kiwi`.

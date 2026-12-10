@@ -29,6 +29,10 @@ def _csv(name):
 
 _load_dotenv(BASE / ".env")
 
+# Upstream reads this variable before .env is loaded, so read it again here.
+# Closed unless explicitly "True": only administrators create accounts.
+REGISTRATION_ENABLED = os.environ.get("KIWI_REGISTRATION_ENABLED", "False").lower() == "true"
+
 # upstream ships a public SECRET_KEY in tcms/settings/common.py; never reuse it
 SECRET_KEY = os.environ["KIWI_SECRET_KEY"]
 

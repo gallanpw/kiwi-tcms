@@ -167,8 +167,8 @@ Superuser melihat semua test plan aktif dan semua test run yang belum selesai. U
 |------|-------|
 | `kiwi_templates/dashboard_all.html` | Salinan `Kiwi/tcms/core/templates/dashboard.html`. Beda: judul panel ("... (all users)"), link SEE ALL tanpa filter user, teks total. Template ini dipakai hanya untuk superuser. |
 | `kiwi_custom_package/dashboard.py` | `AllDataDashboardView(DashboardView)`: memilih `dashboard_all.html` dan mengisi queryset tanpa filter user bila `is_superuser`; selain itu memanggil perilaku upstream. |
-| `kiwi_custom_package/urls.py` | URLconf baru: mengambil `tcms.urls` lalu mengganti route `/` (`core-views-index`) ke `AllDataDashboardView` dan `accounts/register/` ke `AutoActivateRegister`. |
-| `kiwi_custom_package/register.py` | `AutoActivateRegister(Register)`: user baru langsung aktif tanpa verifikasi email. |
+| `kiwi_custom_package/urls.py` | URLconf baru: mengambil `tcms.urls` lalu mengganti route `/` (`core-views-index`) ke `AllDataDashboardView` dan, hanya bila `REGISTRATION_ENABLED`, `accounts/register/` ke `AutoActivateRegister`. |
+| `kiwi_custom_package/register.py` | `AutoActivateRegister(Register)`: user baru langsung aktif tanpa verifikasi email. Dipakai hanya bila pendaftaran dibuka (di server default tertutup). |
 | `kiwi_local_settings.py` dan `deploy/server/kiwi_prod_settings.py` | Masing-masing +2 baris aktif: `ROOT_URLCONF = "kiwi_custom_package.urls"` dan `TEMPLATES[0]["DIRS"].insert(0, ...kiwi_templates)`. |
 
 Semua kode kustomisasi `.py` ada di package `kiwi_custom_package/`. Tanpa file lain, `dashboard_all.html` tidak dipanggil siapa pun.
