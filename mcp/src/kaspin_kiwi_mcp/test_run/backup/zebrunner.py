@@ -48,14 +48,25 @@ def parse_url(url):
     raise zebrunner.ZebrunnerError("Expected a Zebrunner test run URL: https://<workspace>/projects/{KEY}/test-runs/{id}")
 
 
-async def fetch_run(base, username, token, url):
+async def fetch_items(session, url, *, require_complete=False):
+    # list_test_run_test_cases takes no paging arguments and returns the full run.
+    result = await session.call("list_test_run_test_cases", projectKey=url.project, testRunId=url.id)
+    if require_complete and ((result.get("_meta") or {}).get("nextPageToken") or result.get("nextPageToken")):
+        raise zebrunner.ZebrunnerError("Zebrunner returned a next-page token for the execution list; the run is incomplete.")
+    items = result["items"]
+    if not isinstance(items, list):
+        raise TypeError("Zebrunner returned an invalid execution list.")
+    return items
+
+
+async def fetch_run(base, username, token, url, *, require_complete=False):
     try:
         async with zebrunner.open_session(base, username, token) as session:
             run = await session.call("get_test_run", projectKey=url.project, id=url.id)
-            cases = await session.call("list_test_run_test_cases", projectKey=url.project, testRunId=url.id)
-        source, items = run["data"], cases["items"]
-        if not isinstance(source, dict) or not isinstance(items, list):
-            raise TypeError("Zebrunner returned an invalid run or execution list.")
+            items = await fetch_items(session, url, require_complete=require_complete)
+        source = run["data"]
+        if not isinstance(source, dict):
+            raise TypeError("Zebrunner returned an invalid run.")
         return source, items
     except Exception as exc:
         reason = zebrunner._explain(exc)

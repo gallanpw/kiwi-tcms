@@ -105,7 +105,7 @@ def format_report(report):
         f"Not copied: {report['issues']} executions with issues, {report['durations']} with durations.",
     ]
     if report["open"]:
-        lines.append("Warning: The Zebrunner run is still open. Results are not re-synced later.")
+        lines.append("Warning: The Zebrunner run is still open. Use sync_test_run_from_zebrunner to copy later results.")
     if report["resume"] and report["mode"] == "dry run":
         lines.append("An incomplete Kiwi import will be resumed.")
     if report["mode"] == "dry run" and report["executor"]:
@@ -277,6 +277,14 @@ def _start_date(run):
     return date.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _execution_values(case_id, history, status_id, status, executor, sortkey):
+    user = None if status == "IDLE" else executor
+    return {
+        "case": case_id, "case_text_version": history[0]["history_id"], "status": status_id,
+        "assignee": user, "tested_by": user, "sortkey": sortkey,
+    }
+
+
 def _repair_run(kiwi, product_id, repair_items, executions, dry_run, report, files):
     by_case = defaultdict(list)
     for execution in executions:
@@ -442,11 +450,7 @@ def import_run(kiwi, url, source, items, dry_run, report, files=None, load_metad
                 problems.append(f"Kiwi case #{case_id} has no text history.")
                 continue
             status = _status(item)[1]
-            user = None if status == "IDLE" else executor_value
-            values = {
-                "case": case_id, "case_text_version": history[0]["history_id"], "status": status_ids[status],
-                "assignee": user, "tested_by": user, "sortkey": sortkey * 10,
-            }
+            values = _execution_values(case_id, history, status_ids[status], status, executor_value, sortkey * 10)
         pending.append((key, execution_id, values, result_files, paths, comments, copy_comment))
     report["comments"] = sum(copy_comment for *_, copy_comment in pending)
     if problems:
