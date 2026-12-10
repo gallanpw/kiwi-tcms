@@ -23,6 +23,7 @@ from .test_case.create import tools as create_tools
 from .test_case.update import tools as update_tools
 from .test_case.delete import tools as delete_tools
 from .test_run.backup import tools as run_backup_tools
+from .test_run.sync import tools as run_sync_tools
 
 logging.getLogger("httpx").setLevel(logging.WARNING)  # request URLs are noise in the client log
 
@@ -51,6 +52,8 @@ mcp = FastMCP(
         " Use delete_test_case to remove one test case (reversible disabling by default, permanent removal only when "
         "the user explicitly asks), preview first, and write with dry_run=false only after the user agrees."
         " To back up a Zebrunner test run with screenshots or repair missing screenshots in a Kiwi backup, use import_test_run_from_zebrunner, preview first, and write only after the user agrees. Explain that repair deletes a stale import comment once its replacement is stored."
+        " To copy later Zebrunner results into a completed Kiwi backup, use sync_test_run_from_zebrunner. Preview first and write only after the user agrees. Set remove_missing=true only when the user explicitly asks. Explain that removal permanently deletes the execution, its comments, and its attachments."
+        " Use the read-only list_test_run_changes to find project runs that need syncing. Poll get_import_status and show the report verbatim in a code block."
         " For backup progress across projects or in one project or suite, use the read-only backup_coverage tool and show its report verbatim in a code block."
     ),
     stateless_http=True,  # credentials ride on every request; restarts do not break client sessions
@@ -69,6 +72,7 @@ create_tools.register(mcp)
 update_tools.register(mcp)
 delete_tools.register(mcp)
 run_backup_tools.register(mcp)
+run_sync_tools.register(mcp)
 coverage_tools.register(mcp)
 
 

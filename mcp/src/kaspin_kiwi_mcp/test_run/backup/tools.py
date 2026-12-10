@@ -1,7 +1,6 @@
 """MCP entry point for a single-run backup."""
 import asyncio
 import os
-from threading import Lock
 
 from mcp.server.fastmcp import Context
 
@@ -11,12 +10,10 @@ from ...core.runtime import _login, _redact_secrets, _thread
 from ...core.zebrunner import ZebrunnerError
 from ...test_case.backup.zebrunner import fetch_image
 from ...test_case.backup.tools import BACKGROUND_FROM, MAX_CASES
+from ..operations import RunOperation
 from . import zebrunner
 from .files import RunFiles
 from .importer import RunImportError, format_report, import_run, new_report
-
-_writing = set()
-_lock = Lock()
 
 
 async def import_test_run_from_zebrunner(ctx: Context, url: str, dry_run: bool = True) -> str:
@@ -38,15 +35,13 @@ async def import_test_run_from_zebrunner(ctx: Context, url: str, dry_run: bool =
     parsed = zebrunner.parse_url(url)
     base = config.check_zebrunner_host(parsed.base)
     creds = config.creds_from_context(ctx)
-    key = (parsed.project, parsed.id)
+    operation = RunOperation(parsed, writing=not dry_run)
+    conflict = operation.reserve()
+    if conflict is not None:
+        activity = "A sync" if conflict.sync else "An import"
+        return f"{activity} of this Zebrunner run is already in progress. Try again after it finishes."
 
-    if not dry_run:
-        with _lock:
-            if key in _writing:
-                return "An import of this Zebrunner run is already in progress. Try again after it finishes."
-            _writing.add(key)
-
-    background = started = abandoned = False
+    background = False
     try:
         username, token = creds.zebrunner
         owner, password = creds.kiwi
@@ -81,12 +76,6 @@ async def import_test_run_from_zebrunner(ctx: Context, url: str, dry_run: bool =
             raise ValueError(f"Zebrunner returned invalid test run data ({type(exc).__name__}).") from None
 
         def work():
-            nonlocal started
-            if not dry_run:
-                with _lock:
-                    if abandoned:
-                        return  # Cancelled before this worker could take ownership.
-                    started = True
             try:
                 if files.count and not dry_run:
                     files.download = download
@@ -100,10 +89,6 @@ async def import_test_run_from_zebrunner(ctx: Context, url: str, dry_run: bool =
             except Exception as exc:
                 report.update(mode="failed", next="Preview the run again.")
                 raise KiwiError(redact(f"Could not prepare the Kiwi test run backup ({type(exc).__name__}): {exc}")) from None
-            finally:
-                if not dry_run:
-                    with _lock:
-                        _writing.discard(key)
 
         def load_metadata():
             uuids = [uuid for result in files.executions for uuid in result.refs]
@@ -112,11 +97,14 @@ async def import_test_run_from_zebrunner(ctx: Context, url: str, dry_run: bool =
         def download(uuid):
             return asyncio.run(fetch_image(base, username, token, uuid))
 
+        def run_worker():
+            operation.run(work)
+
         try:
             if count + files.count <= BACKGROUND_FROM:
-                await _thread(work)
+                await _thread(run_worker)
             else:
-                job_id = jobs.start(owner, report, work, formatter=render)
+                job_id = jobs.start(owner, report, run_worker, formatter=render)
                 background = True
         except KiwiError:
             raise
@@ -132,11 +120,8 @@ async def import_test_run_from_zebrunner(ctx: Context, url: str, dry_run: bool =
             f"Call get_import_status('{job_id}') about every 15 seconds until it reports done."
         )
     finally:
-        if not dry_run and not background:
-            with _lock:
-                if not started:
-                    abandoned = True
-                    _writing.discard(key)
+        if not background:
+            operation.cancel_pending()
 
 
 def register(mcp):

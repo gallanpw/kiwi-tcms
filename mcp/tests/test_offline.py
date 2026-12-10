@@ -1019,7 +1019,8 @@ def test_hosted_server_lists_case_management_with_old_tools():
     assert names == {"check_connection", "import_from_zebrunner", "backfill_from_zebrunner", "get_file_format", "import_cases",
                      "import_csv_text", "get_import_status", "search_test_case", "create_test_case",
                      "create_test_case_csv", "get_create_format", "get_test_case", "update_test_case",
-                     "delete_test_case", "import_test_run_from_zebrunner", "backup_coverage"}
+                     "delete_test_case", "import_test_run_from_zebrunner", "backup_coverage",
+                     "sync_test_run_from_zebrunner", "list_test_run_changes"}
 
 
 # ---------------------------------------------------------- creation from tables
