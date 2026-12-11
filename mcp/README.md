@@ -11,7 +11,7 @@ Cara kerja: server MCP ini di-hosting di server Kiwi (`https://<domain-kiwi>/mcp
 | `check_connection(zebrunner_url?)` | Cek login Kiwi dan akses Zebrunner. Jalankan ini pertama kali. |
 | `import_from_zebrunner(url, dry_run=true)` | URL suite (`?suiteId=`): case dari suite itu dan semua child-nya; suite induknya hanya dibuat sebagai plan kosong (case milik induk tidak ikut, tempel URL induknya untuk itu). URL case (`?caseId=`): satu case + plan kosong untuk rantai suite induknya. |
 | `backfill_from_zebrunner(url, dry_run=true)` | Lengkapi cadangan lama dari URL suite (`?suiteId=`) atau case (`?caseId=`). Pratinjau dulu, lalu tulis setelah pengguna setuju. |
-| `sync_test_cases_from_zebrunner(url)` | Pratinjau perubahan case dan suite dari URL project, suite beserta turunannya, atau satu case. Tidak menulis ke Kiwi atau Zebrunner. |
+| `sync_test_cases_from_zebrunner(url, dry_run=True, overwrite_conflicts=False)` | Pratinjau dan terapkan perubahan case dan suite ke Kiwi dari URL project, suite beserta turunannya, atau satu case. |
 | `import_test_run_from_zebrunner(url, dry_run=true)` | Cadangkan satu test run beserta hasil dan screenshot-nya ke Kiwi dari URL `https://<workspace>/projects/KEY/test-runs/395`. Pakai URL yang sama untuk memperbaiki cadangan lama. Pratinjau dulu, tulis setelah pengguna setuju. |
 | `sync_test_run_from_zebrunner(url, dry_run=true, remove_missing=false)` | Salin perubahan terbaru dari Zebrunner ke cadangan run yang sudah selesai di Kiwi. Pratinjau dulu, tulis setelah pengguna setuju. |
 | `list_test_run_changes(project)` | Cari run yang belum dicadangkan, belum selesai diimpor, atau memiliki perubahan case dan status. Hanya membaca. |
@@ -44,11 +44,24 @@ Requirements Zebrunner mengisi kolom **Requirements** case (batas 255 karakter; 
 
 Untuk cadangan lama, jalankan `backfill_from_zebrunner(url, dry_run=true)` dengan URL suite atau case. Periksa perubahan yang ditampilkan, lalu ulangi dengan `dry_run=false`. Tool mencocokkan case lewat tag key dalam product yang sama dan melewati case yang hilang, ambigu, atau berstatus DISABLED. Tag dan lampiran yang belum ada bisa ditambahkan meskipun teks case sudah diedit. Teks case hanya diperbarui jika masih cocok dengan hasil impor dari sumber sekarang. Deskripsi plan hanya ditambahkan jika teksnya masih persis penanda impor lama. Ulangi URL yang sama untuk melanjutkan pekerjaan yang terputus. Batas 1.000 case dan pemantauan lewat `get_import_status` berlaku juga untuk backfill.
 
-Gunakan `sync_test_cases_from_zebrunner(url)` untuk membandingkan cadangan Kiwi dengan Zebrunner dan melihat perubahan, konflik, case di trash, serta case atau suite yang hilang. URL project dan suite langsung mengembalikan ID job setelah login Kiwi berhasil. Pantau lewat `get_import_status` dan tampilkan laporan apa adanya. Izin baca Kiwi yang diperlukan mencakup `management.view_product`, `management.view_tag`, `management.view_priority`, `testplans.view_testplan`, `testcases.view_testcase`, `testcases.view_testcasestatus`, dan `attachments.view_attachment`.
-
 Akun QA perlu izin `attachments.add_attachment`, `attachments.view_attachment`, `testcases.add_testcasetag`, `testcases.change_testcase`, dan `testplans.change_testplan`. Izin `management.view_tag` dipakai untuk mengecek tag yang sudah terpasang. Pembuatan nama tag baru memerlukan `management.add_tag`.
 
 **Dengan konfigurasi web server saat ini, file unggahan dilayani dari path media tanpa login. Siapa pun yang memiliki URL file dapat mengunduhnya.**
+
+## Sinkronisasi test case dan suite
+
+Jalankan `sync_test_cases_from_zebrunner(url)` untuk meninjau perubahan. Setelah pengguna setuju, ulangi dengan `dry_run=false` untuk menerapkan perubahan di Kiwi. Gunakan `overwrite_conflicts=true` hanya untuk URL satu case (`?caseId=N`) jika pengguna secara eksplisit meminta nilai Zebrunner menggantikan edit Kiwi. URL project dan suite mengembalikan ID job. Pantau lewat `get_import_status` dan tampilkan laporan apa adanya. Jika ada kegagalan, jalankan ulang URL yang sama untuk melanjutkan.
+
+Case yang masuk trash di Zebrunner dinonaktifkan di Kiwi. Jika dipulihkan di Zebrunner, case yang dinonaktifkan oleh sinkronisasi kembali ke status Kiwi sebelumnya. Suite yang hilang hanya dinonaktifkan jika plan kosong dan tidak punya turunan. Case yang hilang hanya dilaporkan. Komentar internal mencatat nilai yang disinkronkan, dan tag internal pada plan mencatat pergantian nama agar kategori tetap bisa diperbarui saat proses dilanjutkan.
+
+Izin baca Kiwi untuk pratinjau mencakup `management.view_product`, `management.view_tag`, `management.view_priority`, `testplans.view_testplan`, `testcases.view_testcase`, `testcases.view_testcasestatus`, `testcases.view_category`, `attachments.view_attachment`, dan `django_comments.view_comment`.
+
+Izin tambahan untuk menulis bergantung pada perubahan yang diterapkan.
+
+- Case dan kategori memerlukan `testcases.add_testcase`, `testcases.change_testcase`, `testcases.add_category`, dan `django_comments.add_comment`.
+- Plan dan tautan case memerlukan `testplans.add_testplan`, `testplans.change_testplan`, `testcases.add_testcaseplan`, dan `testcases.delete_testcaseplan`. Izin terakhir hanya dipakai untuk melepas tautan case dari plan suite lama.
+- Tag dan lampiran memerlukan `testcases.add_testcasetag`, `testplans.add_testplantag`, `management.add_tag`, dan `attachments.add_attachment`.
+- Plan baru memerlukan `testplans.view_plantype` dan `management.view_version`. Jika product atau versi belum ada, izin yang dipakai mencakup `management.view_classification`, `management.add_classification`, `management.add_product`, dan `management.add_version`.
 
 ## Mencadangkan satu test run
 

@@ -204,6 +204,16 @@ def match_suites(tree, plans, items, case_ids, memberships, *, known=None, use_c
             matches[sid] = SuiteMatch(problem=f"parent suite {parent} is ambiguous")
         else:
             matches.setdefault(sid, SuiteMatch())
+            title = clean(suite["title"])
+            if matches[sid] == SuiteMatch():
+                if title == FALLBACK_PLAN:
+                    matches[sid] = SuiteMatch(problem="title reserved for Kiwi test run backups")
+                elif len(siblings[parent, title]) > 1:
+                    matches[sid] = SuiteMatch(problem="missing plan with a repeated sibling title")
+                elif parent is None or matches[parent].plan_id is not None:
+                    parent_plan = matches[parent].plan_id if parent is not None else None
+                    if by_name[parent_plan, title]:
+                        matches[sid] = SuiteMatch(problem="name and parent already belong to another Kiwi plan")
     return matches
 
 
@@ -230,7 +240,9 @@ def suite_changes(tree, selected, matches, plans, *, gone=(), occupied=()):
             text = clean(plan.get("text"))
             description = clean("\n".join(line for line in text.split("\n") if line != marker))
             target = clean(suite.get("description"))
-            fill = target and text == marker
+            # Marking an empty plan leaves only the marker, so its description
+            # can be filled in the same update.
+            fill = target and (text == marker or not text)
             renamed = clean(plan["name"]) != title
             moved = plan["parent"] != parent_plan or (parent is not None and parent_plan is None)
             differs = description != target and not fill

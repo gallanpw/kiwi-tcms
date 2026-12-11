@@ -1,4 +1,4 @@
-"""Read-only Zebrunner case and suite sync preview."""
+"""Compare and sync Zebrunner cases and suite plans."""
 import asyncio
 import json
 from collections import Counter, defaultdict
@@ -15,9 +15,12 @@ from ...core.zebrunner import ZebrunnerError, _explain, read_with_retry
 from ...test_run.backup.importer import FALLBACK_PLAN
 from ..backup import zebrunner
 from ..backup.files import FileReferences
-from .changes import CaseChange, ComparisonError, compare_case
+from ..common.importer import pending_sync_case
+from . import journal
+from .changes import CaseChange, ComparisonError, TextComparison, _history, compare_case, fingerprint
 from .report import format_report
 from .suites import markers, match_suites, suite_changes, suite_id
+from .writer import Writer
 
 _PLAN_BATCH = 50
 
@@ -28,7 +31,7 @@ class ReadOnlyKiwi:
     allowed = frozenset({
         "Product.filter", "TestPlan.filter", "Tag.filter", "TestCase.filter",
         "TestCase.sortkeys", "TestCase.history", "TestCase.list_attachments",
-        "Priority.filter", "TestCaseStatus.filter",
+        "TestCase.comments", "Priority.filter", "TestCaseStatus.filter", "Category.filter",
     })
 
     def __init__(self, client):
@@ -45,6 +48,25 @@ class ReadOnlyKiwi:
     def call_many(self, method, params):
         self._check(method)
         return self._client.call_many(method, params)
+
+    def first(self, method, query):
+        rows = self.call(method, query)
+        return rows[0] if rows else None
+
+
+class WriteKiwi(ReadOnlyKiwi):
+    writes = frozenset({
+        "Category.create", "Classification.create", "Product.create", "Version.create",
+        "TestPlan.create", "TestPlan.update", "TestPlan.add_tag", "TestPlan.add_case", "TestPlan.remove_case",
+        "TestCase.create", "TestCase.update", "TestCase.add_tag", "TestCase.add_attachment", "TestCase.add_comment",
+    })
+    allowed = ReadOnlyKiwi.allowed | writes | frozenset({
+        "Classification.filter", "Version.filter", "PlanType.filter",
+    })
+
+    def _check(self, method):
+        if method not in self.allowed:
+            raise KiwiError(f"Kiwi RPC method {method!r} is not allowed in the case sync writer")
 
 
 @dataclass(frozen=True)
@@ -124,6 +146,7 @@ class Inventory:
         if len(products) > 1:
             raise KiwiError("Multiple Kiwi products match the Zebrunner project")
         product_id = products[0]["id"] if products else None
+        self.product_id = product_id
         self.plans, self.cases, self.occupied = {}, {}, set()
         self.memberships, self.names = defaultdict(set), defaultdict(set)
         self.by_key, self.keys = {}, {}
@@ -138,15 +161,25 @@ class Inventory:
         if url.case_id is not None:
             query["tag__name__in"] = list(items)
         self.cases = {case["id"]: case for case in kiwi.call("TestCase.filter", query)}
+        if url.case_id is not None and (pending := [pending_sync_case(key) for key in items]):
+            pending_rows = kiwi.call("TestCase.filter", {"category__product": product_id, "extra_link__in": pending})
+            self.cases.update((row["id"], row) for row in pending_rows if row.get("extra_link") in pending)
         for name, ids in self.by_key.items():
             for case_id in ids:
                 self.names[case_id].add(name)
+        pending_keys = {pending_sync_case(key): key for key in items}
+        for cid, row in self.cases.items():
+            key = pending_keys.get(row.get("extra_link"))
+            if key is not None:
+                self.by_key[key].add(cid)
+                self.keys.setdefault(cid, set()).add(key)
 
         if url.case_id is not None:
             # Case preview has only one possible target in normal use.
             for case_id in self.cases:
                 self.memberships[case_id] = {
                     plan["id"] for plan in kiwi.call("TestPlan.filter", {**product, "cases": case_id})
+                    if plan["name"] != FALLBACK_PLAN
                 }
         else:
             populated = kiwi.call("TestPlan.filter", {**product, "cases__isnull": False})
@@ -235,6 +268,12 @@ def _relation_lookup(kiwi):
     cache = {}
 
     def lookup(name, pk):
+        if name == "category":
+            key = (name, pk)
+            if key not in cache:
+                row = kiwi.first("Category.filter", {"id": pk})
+                cache[key] = row["name"] if row else None
+            return cache[key]
         if name not in cache:
             method, attr = methods[name]
             cache[name] = {row["id"]: row[attr] for row in kiwi.call(method, {})}
@@ -245,7 +284,8 @@ def _relation_lookup(kiwi):
     return lookup
 
 
-def _case_change(kiwi, key, rows, inventory, tree, matches, homes, references, lookup, complete):
+def _case_change(kiwi, key, rows, inventory, tree, matches, homes, references, lookup, complete, overwrite,
+                 blocked_plans):
     ids = inventory.by_key.get(key, ())
     if len(rows) > 1:
         return CaseChange(key, "ambiguous", problem="repeated Zebrunner case key")
@@ -259,25 +299,35 @@ def _case_change(kiwi, key, rows, inventory, tree, matches, homes, references, l
     if not rows:
         return CaseChange(key, "gone", case_id) if complete else None
     item, = rows
+    sid = suite_id(item)
+    match = matches.get(sid)
+    if match and match.problem:
+        return CaseChange(key, "ambiguous", case_id, sid, problem=f"suite {sid} is ambiguous")
+    memberships = inventory.memberships.get(case_id, set())
+    if memberships & blocked_plans and (match is None or match.plan_id not in memberships):
+        return CaseChange(key, "ambiguous", case_id, sid, problem="linked Kiwi suite plan is ambiguous")
     if type(item.get("deleted", False)) is not bool:
         return CaseChange(key, "failure", case_id, problem="invalid Zebrunner deleted flag")
     if item.get("deleted") is True:
         if complete and row and not disabled:
             return CaseChange(key, "trashed", case_id, values={"case_status": "DISABLED"})
         return None
+    restore_status = None
     if disabled:
-        return CaseChange(key, "disabled", case_id)
-    sid = suite_id(item)
+        revisions = _history(kiwi, case_id)
+        text = TextComparison(references, {})
+        state = journal.read(kiwi, case_id, revisions, lambda r, name: fingerprint(r, name, text))
+        restore_status = state.disabled_from
+        if restore_status is None:
+            return CaseChange(key, "disabled", case_id)
     if sid not in matches:
         return CaseChange(key, "failure", case_id, sid, problem="Zebrunner case has no listed suite")
-    match = matches[sid]
-    if match.problem:
-        return CaseChange(key, "ambiguous", case_id, sid, problem=f"suite {sid} is ambiguous")
     return compare_case(kiwi, key, item, tree[sid], row, inventory.names[case_id],
-                        inventory.memberships[case_id], homes, match, references, lookup)
+                        inventory.memberships[case_id], homes, match, references, lookup,
+                        overwrite=overwrite, restore_status=restore_status)
 
 
-def _preview(kiwi, connect, base, url, source, report):
+def _preview(kiwi, connect, base, url, source, report, *, overwrite=False):
     items, complete = _index(source, url, report)
     report["phase"] = "Reading Kiwi product, plans, cases and tags"
     inventory = Inventory(kiwi, url, items, report)
@@ -304,16 +354,17 @@ def _preview(kiwi, connect, base, url, source, report):
         report["failures"].append(f"suite {url.suite_id}: missing from Zebrunner and no marked plan in Kiwi")
 
     report["phase"] = "Comparing suites"
-    report["suites"].extend(suite_changes(source.tree, source.selected, matches, plans,
-                                         gone=gone_plans if complete else (), occupied=inventory.occupied))
-    homes = {match.plan_id: plans[match.plan_id] for match in matches.values() if match.plan_id is not None}
+    homes = {match.plan_id: plans[match.plan_id] for match in matches.values()
+             if match.plan_id is not None and not match.shared_suites}
     marked = {pid: markers(plan) for pid, plan in plans.items() if plan["name"] != FALLBACK_PLAN}
     counts = Counter(sid for ids in marked.values() for sid in ids)
     for pid, ids in marked.items():
         if len(ids) == 1 and counts[next(iter(ids))] == 1:
             sid = next(iter(ids))
-            if sid not in matches or not matches[sid].problem:
+            if sid not in matches or not (matches[sid].problem or matches[sid].shared_suites):
                 homes[pid] = plans[pid]
+    blocked_plans = {pid for pid, ids in marked.items()
+                     if any(sid in matches and matches[sid].problem for sid in ids)}
 
     tree = {suite["id"]: suite for suite in source.tree}
     references, lookup = FileReferences(base), _relation_lookup(kiwi)
@@ -323,7 +374,7 @@ def _preview(kiwi, connect, base, url, source, report):
     for key in sorted(candidates):
         try:
             change = _case_change(kiwi, key, items.get(key, ()), inventory, tree, matches,
-                                  homes, references, lookup, complete)
+                                  homes, references, lookup, complete, overwrite, blocked_plans)
         except ComparisonError as exc:
             change = CaseChange(key, "failure", problem=str(exc))
         except Exception as exc:
@@ -331,15 +382,33 @@ def _preview(kiwi, connect, base, url, source, report):
         if change is not None:
             report["cases"].append(change)
         report["processed"] += 1
+    # Single case and moved cases found by key lookup can require a new suite
+    # outside the selected tree. Include just the missing destination chain.
+    selected = set(source.selected)
+    for change in report["cases"]:
+        if change.kind == "new" or change.moved or change.pending:
+            sid = change.suite_id
+            while sid is not None and matches[sid].plan_id is None and not matches[sid].problem:
+                selected.add(sid)
+                sid = tree[sid]["parent"]
+    report["suites"].extend(suite_changes(source.tree, selected, matches, plans,
+                                         gone=gone_plans if complete else (), occupied=inventory.occupied))
+    report["product_new"] = inventory.product_id is None and any(s.kind == "new" for s in report["suites"])
     report["phase"] = "Complete"
+    return inventory, matches, items
 
 
-async def sync_test_cases_from_zebrunner(ctx: Context, url: str) -> str:
-    """Preview sync of Zebrunner test cases and suites. Writes nothing to Kiwi or Zebrunner.
+async def sync_test_cases_from_zebrunner(
+    ctx: Context, url: str, dry_run: bool = True, overwrite_conflicts: bool = False,
+) -> str:
+    """Preview or write Zebrunner test case and suite changes in Kiwi.
 
     Use a project URL (.../projects/KEY/test-cases), a suite URL (?suiteId=N,
-    including descendants), or a single case URL (?caseId=N). Project and suite
-    previews run in the background. Poll get_import_status and show the report verbatim.
+    including descendants), or a single case URL (?caseId=N). Preview first with
+    dry_run=true (default). Use dry_run=false to write to Kiwi after the user agrees.
+    overwrite_conflicts=true requires a single-case URL and an explicit user request
+    to replace Kiwi edits with Zebrunner values. Zebrunner is read-only.
+    Project and suite jobs run in the background. Poll get_import_status and show the report verbatim.
     """
     creds = config.creds_from_context(ctx)
     owner, password = creds.kiwi
@@ -350,6 +419,8 @@ async def sync_test_cases_from_zebrunner(ctx: Context, url: str) -> str:
 
     try:
         parsed = zebrunner.parse_url(url)
+        if overwrite_conflicts and parsed.case_id is None:
+            raise ValueError("overwrite_conflicts requires a single-case URL with caseId")
         base = config.check_zebrunner_host(parsed.base)
         connect = partial(zebrunner.open_session, base, username, token)
         client = await _login(creds)
@@ -358,7 +429,8 @@ async def sync_test_cases_from_zebrunner(ctx: Context, url: str) -> str:
         raise error(redact(_explain(exc, auth_hint=not isinstance(exc, (KiwiError, config.ConfigError))))) from None
 
     report = {"project": parsed.project, "phase": "Listing Zebrunner suites", "processed": 0,
-              "total": "?", "cases": [], "suites": [], "failures": []}
+              "total": "?", "cases": [], "suites": [], "failures": [], "dry_run": dry_run,
+              "written": [], "skipped": [], "write_failures": []}
 
     def render(state):
         return redact(format_report(state))
@@ -371,12 +443,20 @@ async def sync_test_cases_from_zebrunner(ctx: Context, url: str) -> str:
                 phase = report["phase"]
                 report["phase"] = f"{phase} failed"
                 raise ZebrunnerError(redact(_explain(exc))) from None
-            _preview(ReadOnlyKiwi(client), connect, base, parsed, source, report)
+            result = _preview(ReadOnlyKiwi(client), connect, base, parsed, source, report, overwrite=overwrite_conflicts)
+            if not dry_run:
+                inventory, matches, items = result
+
+                def download(uuid):
+                    return asyncio.run(zebrunner.fetch_image(base, username, token, uuid))
+
+                Writer(WriteKiwi(client), parsed, source.tree, inventory, matches, report,
+                       connect, base, download, redact).apply(items)
         except ZebrunnerError:
             raise
         except Exception as exc:
             report["phase"] = "Failed"
-            raise KiwiError(redact(f"Could not preview case sync: {_explain(exc, auth_hint=False)}")) from None
+            raise KiwiError(redact(f"Could not run case sync: {_explain(exc, auth_hint=False)}")) from None
         finally:
             client.http.close()
 
@@ -385,10 +465,10 @@ async def sync_test_cases_from_zebrunner(ctx: Context, url: str) -> str:
         return render(report)
     job_id = jobs.start(owner, report, work, formatter=render)
     return (
-        f"Running preview in the background as job {job_id}. "
+        f"Running {'preview' if dry_run else 'case sync'} in the background as job {job_id}. "
         f"Call get_import_status('{job_id}') about every 15 seconds until it reports done."
     )
 
 
 def register(mcp):
-    mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))(sync_test_cases_from_zebrunner)
+    mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))(sync_test_cases_from_zebrunner)
