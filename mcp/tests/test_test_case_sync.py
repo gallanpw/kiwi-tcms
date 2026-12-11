@@ -120,6 +120,8 @@ class Kiwi:
             return self.members[args[0]["plan"]]
         if method == "TestCase.history":
             return self.history[args[0]]
+        if method == "TestCase.comments":
+            return []
         if method == "TestCase.list_attachments":
             return self.attachments.get(args[0], [])
         pytest.fail(f"Unexpected Kiwi method {method}")
@@ -150,8 +152,8 @@ async def finish_preview(kickoff):
     return result
 
 
-async def run_preview(url):
-    return await asyncio.wait_for(finish_preview(await tools.sync_test_cases_from_zebrunner(None, url)), 10)
+async def run_preview(url, **options):
+    return await asyncio.wait_for(finish_preview(await tools.sync_test_cases_from_zebrunner(None, url, **options)), 30)
 
 
 def preview(url=URL):
@@ -160,15 +162,20 @@ def preview(url=URL):
 
 def test_schema_host_and_read_only_guard(monkeypatch):
     tool = next(t for t in asyncio.run(server.mcp.list_tools()) if t.name == "sync_test_cases_from_zebrunner")
-    assert list(tool.inputSchema["properties"]) == tool.inputSchema["required"] == ["url"]
-    assert "Writes nothing to Kiwi or Zebrunner" in tool.description
+    assert list(tool.inputSchema["properties"]) == ["url", "dry_run", "overwrite_conflicts"]
+    assert tool.inputSchema["required"] == ["url"]
+    assert tool.inputSchema["properties"]["dry_run"]["default"]
+    assert tool.annotations.readOnlyHint is False and tool.annotations.destructiveHint is False
     kiwi, zeb = Kiwi(), Source([], [])
     install(monkeypatch, kiwi, zeb)
     with pytest.raises(config.ConfigError, match="is allowed"):
         preview(URL.replace(BASE, "https://other.invalid"))
     assert not zeb.reads and not kiwi.reads
 
-    def try_write(client, *_):
+    with pytest.raises(ValueError, match="single-case"):
+        asyncio.run(run_preview(URL + "?suiteId=15", overwrite_conflicts=True))
+
+    def try_write(client, *_, **_options):
         client.call("TestCase.update", 1, {"summary": "blocked"})
 
     monkeypatch.setattr(tools, "_preview", try_write)
@@ -177,6 +184,9 @@ def test_schema_host_and_read_only_guard(monkeypatch):
     assert kiwi.reads == []
     with pytest.raises(KiwiError, match="not allowed"):
         tools.ReadOnlyKiwi(kiwi).call_many("TestCase.create", [({"summary": "blocked"},)])
+    for method in ("TestCase.remove", "TestPlan.remove", "Category.remove", "TestCase.add_property"):
+        with pytest.raises(KiwiError, match="not allowed"):
+            tools.WriteKiwi(kiwi).call(method, {})
     assert not kiwi.batches
 
 
@@ -209,8 +219,8 @@ def test_three_way_case_preview(monkeypatch):
     install(monkeypatch, kiwi, Source([suite(15, "One"), suite(150, "Two")], items))
     report = preview()
     for line in (
-        "DEMO-1: unchanged", "DEMO-2: will update (title, text, priority, draft status, requirement, notes)",
-        'add tags "tag", "severity:Critical"', f"add files {FIRST}", "DEMO-3: unchanged",
+        "Unchanged cases (2)", "DEMO-2: will update (title, text, priority, draft status, requirement, notes)",
+        'add tags "tag", "severity:Critical"', f"add files {FIRST}",
         "DEMO-4: edited in Kiwi, kept (title)", "DEMO-5: conflict (title)",
         "DEMO-6: format difference, kept (title)", "DEMO-7: trashed in Zebrunner, would be set DISABLED",
         "DEMO-8: DISABLED in Kiwi, left as is", "DEMO-9: gone, report only",
@@ -221,7 +231,7 @@ def test_three_way_case_preview(monkeypatch):
     ):
         assert line in report
     assert "DEMO-10:" not in report and "SECRET BODY" not in report
-    assert [args[0] for method, args in kiwi.reads if method == "TestCase.history"] == [14, 15, 2, 4, 5, 6]
+    assert [args[0] for method, args in kiwi.reads if method == "TestCase.history"] == [14, 15, 2, 4, 5, 6, 8]
     assert [args[0] for method, args in kiwi.reads if method == "TestCase.list_attachments"] == [2]
 
 
@@ -273,7 +283,7 @@ def test_suite_matching_and_parent_dependencies(monkeypatch):
     kiwi.case(None, 61, cid=900)
     suites = [
         suite(15, "Renamed", 150, description="Fill me"), suite(150, "Other", description="New description"),
-        suite(3, "New parent"), suite(4, "New child", 3), suite(50, "New parent"),
+        suite(3, "Renamed parent"), suite(4, "New child", 3), suite(50, "New parent"),
         suite(51, "New child", 50), suite(70, "Zebrunner Test Runs"), suite(80, "Ambiguous"), suite(82, "Child", 80),
     ]
     install(monkeypatch, kiwi, Source(suites, [source_case(1, 4, lastModifiedAt=NEW), source_case(2, 82)]))
@@ -281,10 +291,10 @@ def test_suite_matching_and_parent_dependencies(monkeypatch):
     for line in (
         'suite 15 "Renamed": renamed from "Old name" | moved to suite 150 | description would be filled',
         'suite 150 "Other": description differs, report only',
-        'suite 3 "New parent": renamed from "Old parent" | matched without a marker',
+        'suite 3 "Renamed parent": renamed from "Old parent" | matched without a marker',
         'suite 4 "New child": renamed from "Old child" | matched without a marker',
         'suite 60 "Empty gone": gone (would be deactivated)', 'suite 61 "Occupied": gone (has cases',
-        'suite 70 "Zebrunner Test Runs": new', 'suite 80 "Ambiguous": ambiguous',
+        'suite 70 "Zebrunner Test Runs": ambiguous', 'suite 80 "Ambiguous": ambiguous',
         'suite 82 "Child": ambiguous (parent suite 80 is ambiguous)', "DEMO-2: ambiguous, skipped",
     ):
         assert line in report
@@ -403,7 +413,7 @@ def test_project_scale_background_progress_and_report_caps(monkeypatch):
     assert "Gone cases (20)" in report and "DEMO-60: gone" in report
     assert "Ambiguous cases (20)" in report and "DEMO-80: ambiguous" in report
     assert "Case failures (20)" in report and "DEMO-99: could not compare" in report
-    assert "Unchanged cases (3455)" in report and "... and 3440 more" in report
+    assert "Unchanged cases (3455)" in report and "DEMO-3555:" not in report and 'suite 562 "' not in report
     reads = Counter(method for method, _ in kiwi.reads)
     assert reads["Tag.filter"] == reads["TestCase.filter"] == 1
     assert reads["TestPlan.filter"] == 2 and reads["TestCase.sortkeys"] == 562

@@ -178,17 +178,21 @@ async def _fetch_pivot(base_url, username, token, url, file_metadata, max_cases)
             uuids = list(dict.fromkeys(
                 uuid for case in cases for uuid in references.for_case(case) if UUID.fullmatch(uuid)
             ))
-            metadata = {}
-            for start in range(0, len(uuids), PAGE_SIZE):
-                batch = uuids[start : start + PAGE_SIZE]
-                try:
-                    data = await z.call("list_files_metadata", fileUuids=batch)
-                except ZebrunnerError as exc:
-                    metadata.update((uuid, {"error": str(exc)}) for uuid in batch)
-                    continue
-                metadata.update((item["uuid"].lower(), item) for item in data.get("items", ()))
-            pivot["file_metadata"] = metadata
+            pivot["file_metadata"] = await file_metadata_for(z, uuids)
         return pivot
+
+
+async def file_metadata_for(session, uuids):
+    metadata = {}
+    for start in range(0, len(uuids), PAGE_SIZE):
+        batch = uuids[start : start + PAGE_SIZE]
+        try:
+            data = await session.call("list_files_metadata", fileUuids=batch)
+        except ZebrunnerError as exc:
+            metadata.update((uuid, {"error": str(exc)}) for uuid in batch)
+            continue
+        metadata.update((item["uuid"].lower(), item) for item in data.get("items", ()))
+    return metadata
 
 
 async def fetch_image(base_url, username, token, uuid):

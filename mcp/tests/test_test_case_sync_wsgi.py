@@ -1,4 +1,4 @@
-"""Exercise the real importer and preview through Kiwi's WSGI JSON-RPC endpoint."""
+"""Exercise the importer and case sync through Kiwi's WSGI JSON-RPC endpoint."""
 import asyncio
 import json
 from datetime import timedelta
@@ -11,6 +11,7 @@ import kaspin_kiwi_mcp
 from kaspin_kiwi_mcp.core.kiwi import KiwiClient
 from kaspin_kiwi_mcp.test_case.backup.completeness import Backup
 from kaspin_kiwi_mcp.test_case.backup.zebrunner import build_tree, to_pivot_case
+from kaspin_kiwi_mcp.test_case.common import importer
 from kaspin_kiwi_mcp.test_case.common.importer import import_pivot, new_report
 from kaspin_kiwi_mcp.test_case.sync import tools
 
@@ -38,7 +39,7 @@ def test_real_kiwi_case_preview(kiwi_wsgi, monkeypatch):
     for permission in (
         "management.view_product", "management.view_tag", "management.view_priority",
         "testplans.view_testplan", "testcases.view_testcase", "testcases.view_testcasestatus",
-        "attachments.view_attachment",
+        "attachments.view_attachment", "django_comments.view_comment", "testcases.view_category",
     ):
         app, codename = permission.split(".")
         reader.user_permissions.add(Permission.objects.get(content_type__app_label=app, codename=codename))
@@ -328,4 +329,360 @@ def test_same_named_siblings_share_one_plan(imported_suites):
         assert report.count(line) == 1 and "Unchanged cases (5)" in report, report
         assert "New suites (" not in report and "Case moves (" not in report
         assert 'suite 2 "Negative":' not in report and 'suite 3 "Negative":' not in report
-        assert 'suite 5 "Negative":' in report
+        assert ('suite 5 "Negative": matched without a marker' in report) == unmark
+    assert "Write failures (0)" in write(url)
+    shared.refresh_from_db()
+    assert shared.text == "" and shared.cases.count() == 4
+
+
+def sync(url, **options):
+    return asyncio.run(run_preview(url, **options))
+
+
+def write(url, **options):
+    return sync(url, dry_run=False, **options)
+
+
+def enable_images(monkeypatch, zeb):
+    async def call(method, **args):
+        assert method == "list_files_metadata" and args["fileUuids"] == [FIRST]
+        return {"items": [{"uuid": FIRST, **metadata()}]}
+
+    async def download(uuid):
+        assert uuid == FIRST
+        return image()
+
+    monkeypatch.setattr(zeb, "call", call, raising=False)
+    monkeypatch.setattr(zeb, "image", download, raising=False)
+
+
+def test_write_suite_and_case_changes_and_preserve_execution(imported_suites, monkeypatch):
+    from django.utils import timezone
+    from tcms.management.models import Build
+    from tcms.testcases.models import TestCase, TestCaseStatus
+    from tcms.testplans.models import TestPlan
+    from tcms.testruns.models import TestExecution, TestRun
+
+    setup, admin = imported_suites
+    project = "WRITES"
+    suites = [suite(1, "Root"), suite(2, "Child", 1), suite(3, "Gone"),
+              suite(4, "Markerless"), suite(5, "Fill")]
+    zeb, plans, url = setup(project, suites, [(1, 1), (2, 1), (3, 1), (4, 4)])
+    enable_images(monkeypatch, zeb)
+    root, child = plans.get(name="Root"), plans.get(name="Child")
+    plans.filter(name="Fill").update(text="")
+    markerless = plans.get(name="Markerless")
+    markerless.text = "QA plan text"
+    markerless.save()
+
+    def case(n):
+        return TestCase.objects.get(tag__name=f"{project}-{n}")
+
+    old_case = case(1)
+    old_text = old_case.text
+    extra = TestPlan.objects.create(name="QA extras", product=root.product, product_version=root.product_version,
+                                    author=root.author, type=root.type)
+    extra.add_case(old_case)
+    build = Build.objects.filter(version=root.product_version).first()
+    run = admin.call("TestRun.create", {"summary": "Existing run", "plan": root.pk, "build": build.pk,
+                                       "manager": root.author_id})
+    admin.call("TestRun.add_case", run["id"], old_case.pk)
+    execution = TestExecution.objects.get(run_id=run["id"], case=old_case)
+    version = execution.case_text_version
+
+    suites[0].update(title="Root renamed", parentSuiteId=2)
+    suites[1]["parentSuiteId"] = None  # Swap: old child must be detached first.
+    suites.remove(suites[2])
+    suites[-1]["description"] = "New description"
+    suites.extend([suite(6, "New parent", 2), suite(7, "New child", 6)])
+    now = timezone.now().isoformat()
+    zeb.items[0].update(testSuite={"id": 2}, title="Updated", priority={"name": "High"},
+                        description=f"New ![]({BASE}/files/{FIRST})", lastModifiedAt=now)
+    zeb.items[1]["deleted"] = True
+    admin.call("TestCase.update", case(2).pk, {"case_status": TestCaseStatus.objects.get(name="PROPOSED").pk})
+    admin.call("TestCase.update", case(3).pk, {"case_status": TestCaseStatus.objects.get(name="DISABLED").pk})
+    zeb.items.append(source_case(5, 7, key=f"{project}-5", lastModifiedAt=now,
+                                 description=f"New ![]({BASE}/files/{FIRST})", requirements=["REQ-5"],
+                                 customField={"qaseTags": "new-tag", "qaseType": "Custom"}))
+    preview = sync(url)
+    assert "will update (title, text, priority, category)" in preview
+    assert "matched without a marker" in preview and "would be deactivated" in preview
+    report = write(url)
+    assert "Write failures (0)" in report, report
+    assert "moved to project root" in report and "added marker" in report and "deactivated" in report
+    root.refresh_from_db()
+    child.refresh_from_db()
+    markerless.refresh_from_db()
+    assert root.parent_id == child.pk and child.parent_id is None and root.name == "Root renamed"
+    assert not plans.get(name="Gone").is_active
+    assert "New description" in plans.get(name="Fill").text
+    assert markerless.text == "QA plan text\n\nImported from Zebrunner suite 4"
+    new = case(5)
+    assert new.requirement == "REQ-5" and new.notes == "[Zebrunner]\nqaseType: Custom"
+    assert new.tag.filter(name="new-tag").exists() and new.extra_link is None
+    assert new.plan.get().parent.parent_id == child.pk
+    updated = case(1)
+    assert set(updated.plan.values_list("id", flat=True)) == {child.pk, extra.pk}
+    assert updated.category.name == "Child" and updated.priority.value == "P1"
+    assert BASE not in updated.text and BASE not in new.text and FIRST in updated.text and FIRST in new.text
+    execution.refresh_from_db()
+    assert execution.case_text_version == version
+    assert updated.get_text_with_version(version) == old_text != updated.text
+    assert TestRun.objects.filter(pk=run["id"]).exists()
+    assert case(2).case_status.name == "DISABLED"
+    assert "Nothing to write." in sync(url)
+
+    zeb.items[1].update(deleted=False, title="Updated while disabled", lastModifiedAt=timezone.now().isoformat())
+    assert "would regain previous Kiwi status" in sync(url)
+    assert "Write failures (0)" in write(url)
+    assert case(2).case_status.name == "PROPOSED" and case(2).summary == "Updated while disabled"
+    assert case(3).case_status.name == "DISABLED"
+    admin.call("TestCase.update", case(2).pk, {"case_status": TestCaseStatus.objects.get(name="DISABLED").pk})
+    assert "WRITES-2: DISABLED in Kiwi, left as is" in sync(url)
+
+
+def test_case_base_advances_and_conflict_override(imported_suites):
+    from django.utils import timezone
+    from tcms.testcases.models import Category, TestCase
+
+    setup, admin = imported_suites
+    zeb, plans, url = setup("BASE", [suite(1, "Name"), suite(2, "Other")], [(1, 1), (2, 1)])
+    record = TestCase.objects.get(tag__name="BASE-1")
+    qa_category = Category.objects.create(product=record.category.product, name="QA category")
+    admin.call("TestCase.update", record.pk, {"category": qa_category.pk})
+    item = zeb.items[0]
+    item.update(title="First update", lastModifiedAt=timezone.now().isoformat())
+    first = write(url)
+    assert "BASE-1: set summary" in first and "Kiwi category kept" in first, first
+    item.update(title="Second update", lastModifiedAt=timezone.now().isoformat())
+    assert "BASE-1: will update (title)" in sync(url)
+    assert "Write failures (0)" in write(url)
+    clean = sync(url)
+    assert "Nothing to write." in clean and "edited in Kiwi, kept (category)" in clean
+    record.refresh_from_db()
+    assert record.summary == "Second update" and record.category_id == qa_category.pk
+
+    admin.call("TestCase.update", record.pk, {"summary": "QA title"})
+    assert "BASE-1: edited in Kiwi, kept (title, category)" in sync(url)
+    item.update(title="Third update", lastModifiedAt=timezone.now().isoformat())
+    assert "BASE-1: conflict (title)" in sync(url)
+    assert "Written (0)" in write(url)
+    one = url + "?caseId=1"
+    assert "Kiwi edits will be overwritten" in sync(one, overwrite_conflicts=True)
+    assert "Write failures (0)" in write(one, overwrite_conflicts=True)
+    record.refresh_from_db()
+    assert record.summary == "Third update" and record.category.name == "Name"
+    item.update(testSuite={"id": 2})
+    assert "Write failures (0)" in write(one)
+    record.refresh_from_db()
+    assert record.category.name == "Other" and record.plan.get().name == "Other"
+    item.update(testSuite={"id": 1})
+    assert "BASE-1: will update (category)" in sync(one)
+
+    second = TestCase.objects.get(tag__name="BASE-2")
+    admin.call("TestCase.update", second.pk, {"category": qa_category.pk})
+    zeb.items[1]["testSuite"] = {"id": 2}
+    report = write(url + "?caseId=2")
+    assert "BASE-2: edited in Kiwi, kept (category) | moved to suite 2" in report, report
+    second.refresh_from_db()
+    assert second.category_id == qa_category.pk and second.plan.get().name == "Other"
+
+
+def test_manual_case_move_and_stale_snapshots(imported_suites, monkeypatch):
+    from django.utils import timezone
+    from tcms.testcases.models import TestCase
+
+    setup, admin = imported_suites
+    suites = [suite(1, "Original"), suite(2, "Manual")]
+    zeb, plans, url = setup("STALE", suites, [(1, 1), (2, 1), (3, 2)])
+    first = TestCase.objects.get(tag__name="STALE-1")
+    original, manual = plans.get(name="Original"), plans.get(name="Manual")
+    admin.call("TestPlan.add_case", manual.pk, first.pk)
+    admin.call("TestPlan.remove_case", original.pk, first.pk)
+    assert "Kiwi suite move kept" in sync(url)
+    assert "Kiwi suite move kept" in write(url)
+    assert first.plan.get().pk == manual.pk
+
+    suites[0]["description"] = "Fill after compare"
+    for item in zeb.items[1:]:
+        item.update(title="Source changed", lastModifiedAt=timezone.now().isoformat())
+    apply = tools.Writer.apply
+
+    def concurrent_edit(writer, items):
+        admin.call("TestPlan.update", original.pk, {"text": original.text + "\n\nQA text"})
+        third = TestCase.objects.get(tag__name="STALE-3")
+        admin.call("TestCase.update", third.pk, {"summary": "QA text"})
+        apply(writer, items)
+
+    monkeypatch.setattr(tools.Writer, "apply", concurrent_edit)
+    report = write(url)
+    assert "changed after comparison" in report and "suite 1 was skipped" in report, report
+    assert TestCase.objects.get(tag__name="STALE-3").summary == "QA text"
+    assert TestCase.objects.get(tag__name="STALE-2").summary == "Case 2"
+    assert plans.get(pk=original.pk).text.endswith("QA text")
+
+
+@pytest.mark.parametrize("lose_response", [False, True], ids=["before-rpc", "after-rpc"])
+def test_retry_each_mutation_in_real_kiwi(imported_suites, monkeypatch, lose_response):
+    from django.utils import timezone
+    from tcms.testcases.models import TestCase
+
+    setup, admin = imported_suites
+    call = tools.WriteKiwi.call
+    writes = []
+    fail_at = None
+
+    def injected(client, method, *args):
+        if method not in client.writes:
+            return call(client, method, *args)
+        writes.append(method)
+        fail = len(writes) == fail_at
+        if fail and not lose_response:
+            raise ConnectionError(f"injected failure before {method}")
+        result = call(client, method, *args)
+        if fail:
+            raise ConnectionError(f"injected failure after {method}")
+        return result
+
+    monkeypatch.setattr(tools.WriteKiwi, "call", injected)
+
+    def prepare(index):
+        project = f"RETRY{int(lose_response)}_{index}"
+        suites = [suite(1, "Old"), suite(2, "Destination"), suite(3, "Retired")]
+        zeb, plans, url = setup(project, suites, [(1, 1), (2, 1), (3, 1)])
+        enable_images(monkeypatch, zeb)
+        suites[0]["title"] = "Renamed"
+        suites.pop()
+        suites.extend([suite(4, "Added", 2), suite(5, "Nested", 4)])
+        now = timezone.now().isoformat()
+        zeb.items[0].update(title="Updated", testSuite={"id": 2},
+                            description=f"![]({BASE}/files/{FIRST})", lastModifiedAt=now)
+        zeb.items[2]["deleted"] = True
+        zeb.items.append(source_case(4, 5, key=f"{project}-4", lastModifiedAt=now,
+                                     customField={"qaseTags": "extra tag"}, requirements=["REQ"]))
+        return zeb, plans, url
+
+    def assert_converged(zeb, plans, url):
+        assert plans.count() == 5
+        assert plans.get(name="Nested").parent_id == plans.get(name="Added").pk
+        assert not plans.get(name="Retired").is_active
+        cases = TestCase.objects.filter(category__product__name=zeb.project)
+        assert cases.count() == 4
+        moved, renamed, trashed, created = [
+            cases.get(tag__name=f"{zeb.project}-{n}") for n in (1, 2, 3, 4)
+        ]
+        assert moved.plan.get().name == moved.category.name == "Destination"
+        assert moved.summary == "Updated" and FIRST in moved.text and BASE not in moved.text
+        assert len(admin.call("TestCase.list_attachments", moved.pk)) == 1
+        assert moved.tag.count() == 1
+        assert renamed.plan.get().name == renamed.category.name == "Renamed"
+        assert trashed.case_status.name == "DISABLED"
+        assert created.requirement == "REQ" and created.tag.filter(name="extra tag").exists()
+        assert created.plan.get().name == "Nested" and not created.extra_link
+        assert "Nothing to write." in sync(url)
+
+    zeb, plans, url = prepare(0)
+    assert "Write failures (0)" in write(url)
+    normal_writes = writes.copy()
+    assert {"TestPlan.create", "TestPlan.update", "TestPlan.add_tag", "TestPlan.add_case", "TestPlan.remove_case",
+            "TestCase.create", "TestCase.update", "TestCase.add_tag", "TestCase.add_attachment",
+            "TestCase.add_comment", "Category.create"} == set(normal_writes)
+    assert_converged(zeb, plans, url)
+
+    for index, method in enumerate(normal_writes, 1):
+        zeb, plans, url = prepare(index)
+        writes.clear()
+        fail_at = index
+        report = write(url)
+        assert f"injected failure {'after' if lose_response else 'before'} {method}" in report, (index, report)
+        fail_at = None
+        if lose_response and method == "TestCase.create":
+            pivot = {"product": zeb.project, "suites": build_tree(zeb.suites, None),
+                     "cases": [to_pivot_case(zeb.items[-1])]}
+            imported = new_report(pivot, False)
+            import_pivot(admin, pivot, False, imported, backup=Backup(pivot, imported, BASE))
+            assert imported["cases_existing"] == [zeb.items[-1]["key"]]
+        recovered = write(url)
+        assert "Write failures (0)" in recovered, (index, method, recovered)
+        assert "injected failure" not in recovered
+        assert_converged(zeb, plans, url)
+        zeb.items[0].update(title="Post-recovery edit", lastModifiedAt=timezone.now().isoformat())
+        assert f"{zeb.project}-1: will update (title)" in sync(url), (index, method, recovered)
+
+
+def test_single_case_creation_uses_matched_plan_id(imported_suites):
+    from tcms.testcases.models import TestCase
+    from tcms.testplans.models import TestPlan
+
+    setup, _ = imported_suites
+    zeb, plans, url = setup("MATCHID", [suite(1, "Home")], [])
+    target = plans.get(name="Home")
+    TestPlan.objects.create(name=target.name, product=target.product, product_version=target.product_version,
+                            author=target.author, type=target.type)
+    zeb.items.append(source_case(1, 1, key="MATCHID-1"))
+    assert "Write failures (0)" in write(url + "?caseId=1")
+    assert TestCase.objects.get(tag__name="MATCHID-1").plan.get().pk == target.pk
+    assert plans.count() == 2
+
+
+def test_single_case_can_create_its_missing_suite_chain(imported_suites):
+    from tcms.testcases.models import TestCase
+
+    setup, _ = imported_suites
+    zeb, plans, url = setup("CHAIN", [], [])
+    zeb.suites.extend([suite(1, "Parent"), suite(2, "Child", 1), suite(3, "Outside scope")])
+    zeb.items.append(source_case(1, 2, key="CHAIN-1"))
+    assert "New suites (2)" in sync(url + "?caseId=1")
+    assert "Write failures (0)" in write(url + "?caseId=1")
+    assert set(plans.values_list("name", flat=True)) == {"Parent", "Child"}
+    assert TestCase.objects.get(tag__name="CHAIN-1").plan.get().parent.name == "Parent"
+
+
+@pytest.mark.parametrize("method", ["Classification.create", "Product.create", "Version.create"])
+@pytest.mark.parametrize("lose_response", [False, True], ids=["before-rpc", "after-rpc"])
+def test_retry_missing_kiwi_product_or_version(imported_suites, monkeypatch, method, lose_response):
+    from tcms.management.models import Classification, Product
+    from tcms.testcases.models import TestCase
+    from tcms.testplans.models import TestPlan
+
+    setup, _ = imported_suites
+    project = f"DEFAULT{method.split('.')[0].upper()}{int(lose_response)}"
+    classification = f"Classification for {project}"
+    monkeypatch.setattr(importer, "CLASSIFICATION", classification)
+    if method == "Version.create":
+        zeb, _, url = setup(project, [], [])
+        Product.objects.get(name=project).version.filter(value="unspecified").update(value="Other")
+    else:
+        zeb, _, _ = setup(project + "_SEED", [], [])
+        zeb.project = project
+        # Leave the target product missing, and use a fresh importer classification.
+        classification += " sync"
+        monkeypatch.setattr(importer, "CLASSIFICATION", classification)
+        url = BASE + f"/projects/{project}/test-cases"
+    zeb.suites.append(suite(1, "Home"))
+    zeb.items.append(source_case(1, 1, key=f"{project}-1"))
+    call = tools.WriteKiwi.call
+    armed = True
+
+    def inject(client, rpc, *args):
+        nonlocal armed
+        fail = armed and rpc == method
+        if fail:
+            armed = False
+            if not lose_response:
+                raise ConnectionError(f"injected {method}")
+        result = call(client, rpc, *args)
+        if fail:
+            raise ConnectionError(f"injected {method}")
+        return result
+
+    monkeypatch.setattr(tools.WriteKiwi, "call", inject)
+    assert f"injected {method}" in write(url + "?caseId=1")
+    recovered = write(url + "?caseId=1")
+    assert "Write failures (0)" in recovered, recovered
+    assert Classification.objects.filter(name=classification).count() == 1
+    product = Product.objects.get(name=project)
+    plan = TestPlan.objects.get(product=product, name="Home")
+    assert product.version.filter(value="unspecified").count() == 1
+    assert TestCase.objects.get(tag__name=f"{project}-1").plan.get().pk == plan.pk
+    assert "Nothing to write." in sync(url)

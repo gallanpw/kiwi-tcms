@@ -6,12 +6,18 @@ Safe to re-run: existing plans, categories and cases (found by key tag) are left
 """
 import re
 from contextlib import nullcontext
+from urllib.parse import quote
 
 PRIORITY = {"High": "P1", "Medium": "P3", "Low": "P4", "Trivial": "P5", "Not set": "P3"}
 CLASSIFICATION = "Zebrunner Import"
 VERSION = "unspecified"
 PLAN_TYPE = "Function"
 SUITE_MARKER = "Imported from Zebrunner suite "
+
+
+def pending_sync_case(key):
+    # Sync reserves the key in the creation RPC before adding the key tag.
+    return "https://zebrunner-sync.invalid/pending/" + quote(key, safe="")
 
 
 def numbered(items):
@@ -57,6 +63,40 @@ def new_report(pivot, dry_run):
             "cases_existing": [], "total": len(pivot["cases"]), "processed": 0}  # fmt: skip
 
 
+def category_id(kiwi, product_id, name):
+    query = {"product": product_id, "name": name}
+    return (kiwi.first("Category.filter", query) or kiwi.call("Category.create", query))["id"]
+
+
+def create_case(kiwi, case, product_id, category, priority, status, parameters, **extra):
+    return kiwi.call("TestCase.create", {
+        "summary": case["title"].strip(), "product": product_id, "category": category,
+        "priority": priority, "case_status": status,
+        "text": case_text(case, parameters=parameters), "is_automated": False, **extra,
+    })
+
+
+def plan_text_with_marker(suite_id, description):
+    marker = f"{SUITE_MARKER}{suite_id}"
+    return f"{description}\n\n{marker}" if description else marker
+
+
+def ensure_product(kiwi, name):
+    product = kiwi.first("Product.filter", {"name": name})
+    if product is None:
+        classification = kiwi.first("Classification.filter", {"name": CLASSIFICATION}) or kiwi.call(
+            "Classification.create", {"name": CLASSIFICATION}
+        )
+        product = kiwi.call("Product.create", {"name": name, "classification": classification["id"]})
+    return product
+
+
+def product_version(kiwi, product_id, dry_run=False):
+    query = {"product": product_id, "value": VERSION}
+    version = kiwi.first("Version.filter", query)
+    return kiwi.call("Version.create", query) if not version and not dry_run else version
+
+
 def import_pivot(kiwi, pivot, dry_run=True, report=None, *, create_product=True, plan_text=None, backup=None):
     """Create everything missing in Kiwi. With dry_run only reads, never writes.
 
@@ -82,15 +122,14 @@ def import_pivot(kiwi, pivot, dry_run=True, report=None, *, create_product=True,
         raise RuntimeError(
             f"Product '{pivot['product']}' does not exist in Kiwi; this tool never creates products. Check the spelling."
         )
-    if not product and not dry_run:
-        classification = kiwi.first("Classification.filter", {"name": CLASSIFICATION}) or kiwi.call(
-            "Classification.create", {"name": CLASSIFICATION}
-        )
-        product = kiwi.call("Product.create", {"name": product_name, "classification": classification["id"]})
     # Kiwi itself adds an "unspecified" version to every new product, so look before creating.
-    version = kiwi.first("Version.filter", {"product": product["id"], "value": VERSION}) if product else None
-    if product and not version and not dry_run:
-        version = kiwi.call("Version.create", {"product": product["id"], "value": VERSION})
+    if product or not dry_run:
+        with backup.write_lock(None, "product", product_name) if backup else nullcontext():
+            if not product:
+                product = ensure_product(kiwi, product_name)
+            version = product_version(kiwi, product["id"], dry_run)
+    else:
+        version = None
     product_id = product["id"] if product else None
 
     plans, categories = {}, {}
@@ -107,10 +146,9 @@ def import_pivot(kiwi, pivot, dry_run=True, report=None, *, create_product=True,
                 plan = kiwi.first("TestPlan.filter", {"name": name, "product": product_id, "parent": parent_id})
             if not plan:
                 report["plans_new"] += 1
-                marker = f"{SUITE_MARKER}{suite['id']}"
                 description = backup.plan_description(suite) if backup else ""
                 if not dry_run:
-                    text = f"{description}\n\n{marker}" if description else marker
+                    text = plan_text_with_marker(suite["id"], description)
                     if plan_text is not None:
                         text = plan_text.format(title=suite["title"])
                     values = {
@@ -132,6 +170,10 @@ def import_pivot(kiwi, pivot, dry_run=True, report=None, *, create_product=True,
             if product_id:
                 if case["key"]:
                     existing = kiwi.first("TestCase.filter", {"tag__name": case["key"], "category__product": product_id})
+                    if backup and not existing:
+                        existing = kiwi.first("TestCase.filter", {
+                            "extra_link": pending_sync_case(case["key"]), "category__product": product_id,
+                        })
                 else:
                     plan_id = plans.get(case["suite"])
                     if plan_id is not None:
@@ -150,19 +192,12 @@ def import_pivot(kiwi, pivot, dry_run=True, report=None, *, create_product=True,
                 continue
             name = suite_names[case["suite"]]
             if name not in categories:
-                category = kiwi.first("Category.filter", {"product": product_id, "name": name}) or kiwi.call(
-                    "Category.create", {"product": product_id, "name": name}
-                )
-                categories[name] = category["id"]
-            created = kiwi.call(
-                "TestCase.create",
-                {
-                    "summary": summary, "product": product_id, "category": categories[name],
-                    "priority": priority.get(case["priority"], priority["Not set"]),
-                    "case_status": status["PROPOSED" if case.get("draft") else "CONFIRMED"],
-                    "text": case_text(case, parameters=parameters), "is_automated": False,
-                },
-            )  # fmt: skip
+                with backup.write_lock(product_id, "category", name) if backup else nullcontext():
+                    categories[name] = category_id(kiwi, product_id, name)
+            created = create_case(
+                kiwi, case, product_id, categories[name], priority.get(case["priority"], priority["Not set"]),
+                status["PROPOSED" if case.get("draft") else "CONFIRMED"], parameters,
+            )
             if case["key"]:
                 kiwi.call("TestCase.add_tag", created["id"], case["key"])
             kiwi.call("TestPlan.add_case", plans[case["suite"]], created["id"])
