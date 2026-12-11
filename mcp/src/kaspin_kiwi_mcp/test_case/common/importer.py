@@ -11,6 +11,7 @@ PRIORITY = {"High": "P1", "Medium": "P3", "Low": "P4", "Trivial": "P5", "Not set
 CLASSIFICATION = "Zebrunner Import"
 VERSION = "unspecified"
 PLAN_TYPE = "Function"
+SUITE_MARKER = "Imported from Zebrunner suite "
 
 
 def numbered(items):
@@ -106,7 +107,7 @@ def import_pivot(kiwi, pivot, dry_run=True, report=None, *, create_product=True,
                 plan = kiwi.first("TestPlan.filter", {"name": name, "product": product_id, "parent": parent_id})
             if not plan:
                 report["plans_new"] += 1
-                marker = f"Imported from Zebrunner suite {suite['id']}"
+                marker = f"{SUITE_MARKER}{suite['id']}"
                 description = backup.plan_description(suite) if backup else ""
                 if not dry_run:
                     text = f"{description}\n\n{marker}" if description else marker

@@ -1,12 +1,10 @@
 """Run sync against Kiwi's WSGI app when Kiwi sources and dependencies are on PYTHONPATH."""
 import asyncio
-import importlib.util
 import json
 from copy import deepcopy
 from pathlib import Path
 
 import httpx
-import pytest
 
 import kaspin_kiwi_mcp
 from kaspin_kiwi_mcp.core.kiwi import KiwiClient
@@ -14,30 +12,8 @@ from kaspin_kiwi_mcp.test_run.backup import tools as backup
 from kaspin_kiwi_mcp.test_run.sync import tools as sync
 from test_test_run import PNG, PNG_METADATA, URL, UUID1, UUID2
 
-pytestmark = pytest.mark.skipif(
-    not all(importlib.util.find_spec(module) for module in ("django", "tcms")),
-    reason="Kiwi sources and Django dependencies are required on PYTHONPATH",
-)
-
-
-def test_sync_through_real_kiwi_wsgi(tmp_path, monkeypatch):
-    from django.conf import settings
-    from django.core.management import call_command
-
-    from tcms.settings import common
-
-    database = tmp_path / "kiwi.sqlite3"
-    media = tmp_path / "uploads"
-    overrides = {name: getattr(common, name) for name in vars(common) if name.isupper()}
-    overrides.update(
-        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": str(database)}},
-        TEMP_DIR=tmp_path, MEDIA_ROOT=str(media), ALLOWED_HOSTS=["kiwi.invalid"], ANONYMOUS_ANALYTICS=False,
-        CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}},
-        MAILERS={"default": {"BACKEND": "django.core.mail.backends.locmem.EmailBackend"}},
-        PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"],
-    )
-    settings.configure(**overrides)
-    from tcms.wsgi import application
+def test_sync_through_real_kiwi_wsgi(kiwi_wsgi, monkeypatch):
+    application, media = kiwi_wsgi
 
     from attachments.models import Attachment
     from django.contrib.auth import get_user_model
@@ -49,8 +25,6 @@ def test_sync_through_real_kiwi_wsgi(tmp_path, monkeypatch):
     from tcms.testruns.models import TestExecution
 
     assert Path(kaspin_kiwi_mcp.__file__).resolve().is_relative_to(Path(__file__).resolve().parents[1])
-    call_command("migrate", verbosity=0, interactive=False)
-    assert database.is_file()
     users = get_user_model()
     executor = users.objects.create_user(username="executor", password="executor-test-password")
     qa = users.objects.create_user(username="qa", password="qa-test-password")

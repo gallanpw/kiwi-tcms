@@ -1,23 +1,9 @@
 """Case-key matching and execution ownership shared by sync and its project report."""
-import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 from ..backup.importer import _case_key
-
-
-class CaseTags:
-    def __init__(self, kiwi, product_id, project):
-        self.cases = defaultdict(set)
-        self.keys = defaultdict(set)
-        key_tag = re.compile(re.escape(project) + r"-[0-9]+")
-        for tag in kiwi.call("Tag.filter", {"case__category__product": product_id}):
-            name, case_id = tag["name"], tag["case"]
-            if case_id is None:
-                continue
-            self.cases[name].add(case_id)
-            if key_tag.fullmatch(name):
-                self.keys[case_id].add(name)
+from ...core.kiwi import CaseTags as CaseTags
 
 
 @dataclass(frozen=True)

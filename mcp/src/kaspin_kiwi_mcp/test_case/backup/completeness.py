@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from threading import Lock
 from weakref import WeakValueDictionary
 
-from ..common.importer import case_text, format_report, parameter_block
+from ..common.importer import SUITE_MARKER, case_text, format_report, parameter_block
 from .files import FileReferences, attachment_paths, file_size, upload_image
 
 _KEY = re.compile(r"[A-Za-z][A-Za-z0-9_]*-\d+")
@@ -48,6 +48,14 @@ def _tag_names(case):
     if state and state not in ("Manual", "Not Automated"):
         tags.append(f"automation:{state}")
     return dict.fromkeys(name.strip() for name in tags if name.strip())
+
+
+def tag_skip_reason(name):
+    if len(name) > 255:
+        return "over 255 characters"
+    if _KEY.fullmatch(name):
+        return "looks like a case key"
+    return None
 
 
 def _case_fields(case):
@@ -165,8 +173,7 @@ class Backup:
         key = case["key"]
         tags = []
         for name in _tag_names(case):
-            if len(name) > 255 or _KEY.fullmatch(name):
-                reason = "over 255 characters" if len(name) > 255 else "looks like a case key"
+            if reason := tag_skip_reason(name):
                 self.skipped[f"tag {name!r} skipped ({reason})"].append(key)
             else:
                 tags.append(name)
@@ -354,7 +361,7 @@ class Backup:
         if not description.strip():
             return
         label = suite["title"]
-        marker = f"Imported from Zebrunner suite {suite['id']}"
+        marker = f"{SUITE_MARKER}{suite['id']}"
         text = f"{description}\n\n{marker}".strip()
         try:
             with self.write_lock(product_id, "plan", suite["id"]):
