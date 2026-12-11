@@ -39,18 +39,6 @@ async def _runs(session, project):
     return [run async for run in session.pages("list_test_runs", projectKey=project)]
 
 
-async def _read_with_retry(connect, read, *args):
-    for attempt in range(2):
-        try:
-            # A transport error cancels the MCP session's task group. Catch it
-            # after the session has exited so the retry gets a fresh task group.
-            async with connect() as session:
-                return await read(session, *args)
-        except Exception:
-            if attempt:
-                raise
-
-
 def _diff(items, statuses, executions, tags, executor):
     matches, absent = compare_cases(items, executions, tags)
     counts = Counter()
@@ -76,7 +64,7 @@ async def list_changes(kiwi, base, username, token, project, executor, report):
     tags = CaseTags(kiwi, product["id"], project) if backups else None
     connect = partial(zebrunner.open_session, base, username, token)
     try:
-        runs = await _read_with_retry(connect, _runs, project)
+        runs = await zebrunner.read_with_retry(connect, _runs, project)
     except Exception as exc:
         raise zebrunner.ZebrunnerError(
             f"Zebrunner run list unreadable after retry ({zebrunner._explain(exc)})"
@@ -91,7 +79,7 @@ async def list_changes(kiwi, base, username, token, project, executor, report):
                 report["runs"].append(f"{label}: incomplete import")
                 continue
             try:
-                items, statuses = await _read_with_retry(connect, _results, url)
+                items, statuses = await zebrunner.read_with_retry(connect, _results, url)
             except Exception as exc:
                 report["runs"].append(f"{label}: Zebrunner run unreadable after retry ({zebrunner._explain(exc)})")
                 continue

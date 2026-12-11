@@ -40,16 +40,35 @@ class _Session:
             raise ZebrunnerError("Zebrunner get_image_file_content did not return one image")
         return content[0]
 
-    async def pages(self, tool, **args):
+    async def pages(self, tool, *, require_complete=False, **args):
         token = None
+        seen = set()
         while True:
             extra = {"pageToken": token} if token else {}
             data = await self.call(tool, maxPageSize=PAGE_SIZE, **args, **extra)
+            if require_complete and (not isinstance(data, dict) or not isinstance(data.get("items"), list)
+                                     or any(not isinstance(item, dict) for item in data["items"])):
+                raise ZebrunnerError(f"Zebrunner {tool} returned an invalid page")
             for item in data.get("items", []):
                 yield item
             token = (data.get("_meta") or {}).get("nextPageToken")
+            if require_complete and token is not None:
+                if not isinstance(token, str) or token in seen:
+                    raise ZebrunnerError(f"Zebrunner {tool} returned an invalid or repeated page token")
+                seen.add(token)
             if not token:
                 return
+
+
+async def read_with_retry(connect, read, *args):
+    for attempt in range(2):
+        try:
+            # Exit the cancelled task group before opening another MCP session.
+            async with connect() as session:
+                return await read(session, *args)
+        except Exception:
+            if attempt:
+                raise
 
 
 def _explain(exc, *, auth_hint=True):

@@ -263,7 +263,7 @@ def test_new_tool_schema_and_existing_registrations():
         "check_connection", "import_from_zebrunner", "backfill_from_zebrunner", "get_file_format", "import_cases", "import_csv_text",
         "get_import_status", "search_test_case", "create_test_case", "create_test_case_csv", "get_create_format",
         "get_test_case", "update_test_case", "delete_test_case", "backup_coverage",
-        "sync_test_run_from_zebrunner", "list_test_run_changes",
+        "sync_test_run_from_zebrunner", "list_test_run_changes", "sync_test_cases_from_zebrunner",
     }
     assert tool.inputSchema["required"] == ["url"]
     assert set(tool.inputSchema["properties"]) == {"url", "dry_run"}

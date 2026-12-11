@@ -117,6 +117,23 @@ def to_pivot_case(item):
     return case
 
 
+async def list_case_items(session, project, expression=None, *, require_complete=False):
+    args = {"filter": expression} if expression is not None else {}
+    if require_complete:
+        args["require_complete"] = True
+    return [
+        item async for item in session.pages(
+            "list_test_cases", projectKey=project, includeFields="steps,requirements", **args,
+        )
+    ]
+
+
+def suite_case_filters(ids):
+    for start in range(0, len(ids), SUITE_IDS_PER_REQUEST):
+        chunk = ",".join(str(x) for x in ids[start : start + SUITE_IDS_PER_REQUEST])
+        yield f"testSuite.id IN ({chunk})"
+
+
 async def count_suites(base_url, username, token, project):
     try:
         async with open_session(base_url, username, token) as z:
@@ -141,15 +158,7 @@ async def _fetch_pivot(base_url, username, token, url, file_metadata, max_cases)
     async with open_session(base_url, username, token) as z:
         suites = [s async for s in z.pages("list_test_suites", projectKey=project)]
         if url.case_id is not None:
-            items = [
-                i
-                async for i in z.pages(
-                    "list_test_cases",
-                    projectKey=project,
-                    filter=f"id = {url.case_id}",
-                    includeFields="steps,requirements",
-                )
-            ]
+            items = await list_case_items(z, project, f"id = {url.case_id}")
             if not items:
                 raise ZebrunnerError(f"Test case {url.case_id} not found in {project}")
             tree = build_tree(suites, items[0]["testSuite"]["id"], with_children=False)
@@ -158,17 +167,8 @@ async def _fetch_pivot(base_url, username, token, url, file_metadata, max_cases)
             items = []
             # cases only from the chosen suite and its children; ancestors stay empty plans
             ids = [s["id"] for s in build_tree(suites, url.suite_id, with_ancestors=False)]
-            for start in range(0, len(ids), SUITE_IDS_PER_REQUEST):
-                chunk = ",".join(str(x) for x in ids[start : start + SUITE_IDS_PER_REQUEST])
-                items += [
-                    c
-                    async for c in z.pages(
-                        "list_test_cases",
-                        projectKey=project,
-                        filter=f"testSuite.id IN ({chunk})",
-                        includeFields="steps,requirements",
-                    )
-                ]
+            for expression in suite_case_filters(ids):
+                items.extend(await list_case_items(z, project, expression))
         cases = [to_pivot_case(i) for i in items if not i.get("deleted")]
         if max_cases is not None and len(cases) > max_cases:
             raise ValueError(f"{len(cases)} cases is over the limit of {max_cases} per import; split the source.")
